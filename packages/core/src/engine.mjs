@@ -1,5 +1,5 @@
 import { addChange, addExpectation, addTime, buildResult, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
-import { evaluateSchedule } from "./evaluation.mjs";
+import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { observeEngine } from "./observations.mjs";
 
@@ -16,6 +16,12 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   let dispatchPosition = owner.lastDeliveryPosition ?? "0";
   let dispatchWrapped = dispatchPosition === "0";
   const dispatchStartingPosition = dispatchPosition;
+  let dispatchWrapUpperPosition = dispatchPosition;
+  const refreshUpperPosition = await store.getUpperPosition("schedules");
+  let refreshPosition = owner.lastCalendarRefreshPosition ?? "0";
+  const refreshStartingPosition = refreshPosition;
+  let refreshWrapped = refreshPosition === "0";
+  let refreshComplete = false;
   let stopDeadline = Infinity;
 
   const started = buildResult("getEngineStatus", {}, (await store.getInstance()).instanceId, getNow(runtime.clock), await observeEngine(store, getNow(runtime.clock)));
@@ -63,13 +69,39 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         let progressed = false;
 
         if (!stopRequested && attemptsStarted < maximumAttempts) {
+          if (!refreshComplete) {
+            let refreshSchedules = await store.getCalendarSchedules({ afterPosition: refreshPosition, upperPosition: refreshUpperPosition, limit: 1 });
+
+            if (!refreshSchedules.length && !refreshWrapped) {
+              refreshPosition = "0";
+              refreshWrapped = true;
+              refreshSchedules = await store.getCalendarSchedules({ afterPosition: refreshPosition, upperPosition: refreshUpperPosition, limit: 1 });
+            }
+
+            const schedule = refreshSchedules[0];
+
+            if (!schedule || (refreshWrapped && refreshStartingPosition !== "0" && BigInt(schedule.position) > BigInt(refreshStartingPosition))) {
+              refreshComplete = true;
+            } else {
+              const refresh = await refreshCalendarSchedule(store, schedule, instance, owner, runtime, now);
+
+              if (refresh.committed) refreshPosition = schedule.position;
+            }
+
+            progressed = !refreshComplete;
+          }
+
           const lease = await store.getLease();
           const schedules = await store.getDueSchedules({ now, afterPosition: lease.lastSchedulePosition, limit: 1 });
 
           if (schedules[0]) {
             const evaluation = await evaluateScheduleSafely(store, schedules[0], instance, owner, runtime, now);
 
-            progressed = evaluation.committed && evaluation.progressed && !evaluation.capacityBlocked;
+            progressed ||= evaluation.committed && evaluation.progressed && !evaluation.capacityBlocked;
+
+            if (evaluation.materializedQueuePosition && BigInt(evaluation.materializedQueuePosition) > BigInt(dispatchWrapUpperPosition)) {
+              dispatchWrapUpperPosition = evaluation.materializedQueuePosition;
+            }
           }
 
           let eligible = await store.getEligibleDeliveries({ now, afterQueuePosition: dispatchPosition, limit: instance.settings.admissionBatchSize });
@@ -85,7 +117,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           for (const delivery of eligible) {
             if (attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
 
-            if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchStartingPosition)) break;
+            if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchWrapUpperPosition)) break;
 
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
@@ -178,6 +210,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         evidence = await runtime.adapter(admission.action.config, admission.envelope, {
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
           attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
+          replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
         });
         runtime.fault?.("invocation:afterEffect");
       }
@@ -216,7 +249,8 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
     if (schedule.state === "paused") continue;
 
     const terminalGate = getTerminalGate(delivery, schedule, now, { admission: delivery.state !== "inFlight" });
-    const mustHold = delivery.state !== "inFlight" && delivery.uncertainEffect && (!canReplay(delivery, now) || (delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady));
+    const mustHold = delivery.state !== "inFlight" && (!canReplay(delivery, now)
+      || (delivery.uncertainEffect && delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady));
 
     if (!terminalGate && !mustHold) continue;
     if (!terminalGate && delivery.state === "held" && delivery.blockReason === "uncertainEffect") continue;
@@ -227,7 +261,14 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
     plan.owner = owner;
     addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
     addExpectation(plan, "schedules", schedule.scheduleId, schedule);
-    addChange(plan, "deliveries", transitionDelivery(delivery, terminalGate?.state ?? "held", now, terminalGate?.reason ?? "uncertainEffect"));
+    const nextDelivery = transitionDelivery(delivery, terminalGate?.state ?? "held", now, terminalGate?.reason ?? "uncertainEffect");
+
+    if (terminalGate && delivery.state === "inFlight" && !delivery.uncertainEffect) {
+      nextDelivery.uncertainEffect = true;
+      nextDelivery._pendingEffectAttemptId = delivery.lastAttemptId;
+    }
+
+    addChange(plan, "deliveries", nextDelivery);
     await store.reconcileDeliveries(plan);
   }
 
@@ -239,7 +280,7 @@ async function admitDelivery(store, delivery, instance, owner, runtime, now) {
 
   if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return null;
   if (getTerminalGate(delivery, schedule, now, { admission: true })) return null;
-  if (delivery.uncertainEffect && (!canReplay(delivery, now) || (delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady))) return null;
+  if (!canReplay(delivery, now) || (delivery.uncertainEffect && delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady)) return null;
 
   const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: instance.settings.maxUnresolvedDeliveriesPerSchedule + 1 });
 
@@ -265,6 +306,9 @@ async function admitDelivery(store, delivery, instance, owner, runtime, now) {
     _scheduleId: delivery.scheduleId, attemptNumber: nextDelivery.attemptCount, ownerEpoch: owner.ownerEpoch,
     admittedAt: now, startedAt: null, deadlineAt: addTime(now, delivery.policies.retry.attemptTimeoutMs), settledAt: null,
     outcome: null, effect: "none", code: null, diagnostic: "", diagnosticTruncated: false, receipt: null, staleResult: false,
+    _replaySafetyDeadlineAt: (delivery.uncertainEffect || delivery._effectAccepted)
+      && delivery.policies.retry.uncertainRetry !== "always" && !delivery.retryCampaign?.allowPossibleDuplicate
+      ? getReplaySafetyDeadline(nextDelivery) : null,
   };
   const envelope = buildCommandEnvelope(instance, nextDelivery, attempt);
 
@@ -316,6 +360,7 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
       });
       addChange(plan, "deliveries", {
         ...delivery, acceptanceReceipt: evidence.receipt ?? delivery.acceptanceReceipt,
+        _effectAccepted: delivery._effectAccepted || evidence.effect === "accepted",
         deliveryRevision: increment(delivery.deliveryRevision),
       });
 

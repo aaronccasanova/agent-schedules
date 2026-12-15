@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import * as nativeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -272,6 +273,101 @@ test.test("UTC and monotonic deadline guards expire independently including admi
 
   assert.equal(notStarted.outcome, "canceledBeforeInvocation");
   assert.equal(notStarted.startedAt, null);
+});
+
+for (const elapsedAfterHorizonMs of [0, 1]) {
+  test.test(`credential loading reaching replay horizon plus ${elapsedAfterHorizonMs} ms prevents command spawn`, async (context) => {
+    const base = Date.parse("2026-12-15T12:00:00Z");
+    const credentialFilePath = path.join(workingDirPath, `replay-credential-${elapsedAfterHorizonMs}`);
+    const effectFilePath = path.join(workingDirPath, `forbidden-replay-effect-${elapsedAfterHorizonMs}`);
+    const openFile = nativeFs.promises.open;
+    let wallTime = base + 999;
+    let credentialRead = false;
+
+    await fs.writeFile(credentialFilePath, "synthetic-credential");
+    context.mock.method(nativeFs.promises, "open", async (...arguments_) => {
+      const fileHandle = await openFile(...arguments_);
+
+      if (arguments_[0] !== credentialFilePath) return fileHandle;
+
+      const readFileHandle = fileHandle.read;
+
+      context.mock.method(fileHandle, "read", async (...readArguments) => {
+        const readResult = await readFileHandle.apply(fileHandle, readArguments);
+
+        credentialRead = true;
+        wallTime = base + 1000 + elapsedAfterHorizonMs;
+
+        return readResult;
+      });
+
+      return fileHandle;
+    });
+
+    const commandConfig = buildCommandConfig(`require("node:fs").writeFileSync(${JSON.stringify(effectFilePath)},"effect");`, {credentialFiles: {SECRET: credentialFilePath}});
+    const commandResult = await executeCommand(commandConfig, buildEnvelope({attemptDeadlineAt: new Date(base + 5000).toISOString()}), {
+      now: () => wallTime,
+      replaySafetyDeadlineAt: new Date(base + 1000).toISOString(),
+    });
+
+    assert.equal(credentialRead, true);
+    assert.equal(commandResult.outcome, "canceledBeforeInvocation");
+    assert.equal(commandResult.effect, "none");
+    assert.equal(commandResult.code, "REPLAY_SAFETY_EXPIRED");
+    assert.equal(commandResult.startedAt, null);
+    await assert.rejects(fs.stat(effectFilePath), {code: "ENOENT"});
+  });
+}
+
+test.test("replay begun before its horizon may complete after that horizon", async () => {
+  const base = Date.parse("2026-12-15T12:00:00Z");
+  const startedFilePath = path.join(workingDirPath, "replay-started");
+  const releaseFilePath = path.join(workingDirPath, "replay-release");
+  const controller = new AbortController();
+  let wallTime = base + 999;
+  const commandConfig = buildCommandConfig(`
+    const fs = require("node:fs");
+    fs.writeFileSync(${JSON.stringify(startedFilePath)},"started");
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(releaseFilePath)})) return;
+      clearInterval(timer);
+    },5);
+  `);
+  const command = executeCommand(commandConfig, buildEnvelope({attemptDeadlineAt: new Date(base + 5000).toISOString()}), {
+    signal: controller.signal,
+    now: () => wallTime,
+    attemptTimeoutMs: 3000,
+    replaySafetyDeadlineAt: new Date(base + 1000).toISOString(),
+  });
+
+  try {
+    await waitForFile(startedFilePath);
+    wallTime = base + 1001;
+    await fs.writeFile(releaseFilePath, "release");
+
+    const commandResult = await command;
+
+    assert.equal(commandResult.outcome, "accepted");
+    assert.equal(commandResult.effect, "accepted");
+    assert.equal(commandResult.startedAt, new Date(base + 999).toISOString());
+  } finally {
+    controller.abort();
+    await command;
+  }
+});
+
+test.test("an envelope replay deadline alone does not restrict a no-risk invocation", async () => {
+  const base = Date.parse("2026-12-15T12:00:00Z");
+
+  for (const replaySafetyDeadlineAt of [undefined, null]) {
+    const commandResult = await executeCommand(buildCommandConfig("process.exitCode=0;"), buildEnvelope({
+      replaySafetyDeadlineAt: new Date(base).toISOString(),
+      attemptDeadlineAt: new Date(base + 5000).toISOString(),
+    }), {now: () => base + 1000, replaySafetyDeadlineAt});
+
+    assert.equal(commandResult.outcome, "accepted");
+    assert.equal(commandResult.effect, "accepted");
+  }
 });
 
 test.test("a successful receipt observed after either deadline remains uncertain evidence", async () => {

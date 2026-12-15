@@ -253,6 +253,7 @@ async function prepareRetry(input, store, instance, plan) {
   assertRevision(input.expectedDeliveryRevision, delivery.deliveryRevision);
 
   if (schedule.state !== "enabled" || !["failed", "blocked", "held"].includes(delivery.state)) throw createError("DELIVERY_STATE_CONFLICT", "This delivery is not eligible for deliberate retry.");
+  if (await store.countRecords("attempts", { deliveryId: delivery.deliveryId, active: true })) throw createError("DELIVERY_STATE_CONFLICT", "An earlier attempt for this delivery remains active.");
   if (delivery.expiresAt && delivery.expiresAt <= plan.now) throw createError("DELIVERY_EXPIRED", "The original delivery deadline has elapsed.");
   if (input.additionalAttempts !== undefined && delivery.policies.retry.maxAttempts === null) throw createError("INVALID_INPUT", "An unlimited attempt budget cannot be extended.");
   if (input.additionalDurationMs !== undefined && delivery.policies.retry.retryDurationMs === null) throw createError("INVALID_INPUT", "An unlimited retry deadline cannot be extended.");

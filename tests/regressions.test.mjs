@@ -325,14 +325,239 @@ function createTemporaryDirectory(context) {
   return temporaryDirPath;
 }
 
-async function createFixture(context, settings = {}) {
+test.test('retry duration expiry cannot admit another attempt while the original is active', async (context) => {
+  const fixture = await createFixture(context);
+  const delivery = buildDelivery('delivery', 'schedule', 1);
+
+  delivery.policies.overlap = 'allow';
+  delivery.policies.maxConcurrentDeliveries = 2;
+  delivery.policies.retry.retryDurationMs = 2000;
+  delivery.policies.retry.attemptTimeoutMs = 30000;
+  delivery.action.replaySafety = {mode: 'unproven'};
+  await seedEngine(fixture, [buildSchedule('schedule', 1)], [delivery]);
+
+  let elapsedMilliseconds = 0;
+  let resolveEvidence;
+  let invocationCount = 0;
+  const runtime = buildRuntime({
+    clock: {now: () => Date.parse(now) + elapsedMilliseconds, monotonicNow: () => elapsedMilliseconds},
+    adapter: async () => {
+      invocationCount += 1;
+      return new Promise((resolve) => { resolveEvidence = resolve; });
+    },
+  });
+  const engine = await startEngineSession(fixture.store, runtime);
+
+  try {
+    await waitUntil(() => invocationCount === 1);
+    elapsedMilliseconds = 2100;
+    await waitUntil(async () => (await fixture.store.getRecord('deliveries', delivery.deliveryId)).state === 'failed');
+
+    const failedDelivery = await fixture.store.getRecord('deliveries', delivery.deliveryId);
+    const scheduler = createScheduler({clock: runtime.clock});
+    const retryInput = {
+      requestId: 'retry-active', deliveryId: delivery.deliveryId,
+      expectedDeliveryRevision: failedDelivery.deliveryRevision, additionalDurationMs: 5000,
+      allowPossibleDuplicate: true,
+    };
+    const retry = await scheduler.execute('retryDelivery', retryInput, fixture.store);
+
+    assert.equal(retry.error?.code, 'DELIVERY_STATE_CONFLICT');
+    assert.equal(failedDelivery.uncertainEffect, true);
+    assert.equal(await fixture.store.countRecords('attempts', {deliveryId: delivery.deliveryId, active: true}), 1);
+    assert.equal(invocationCount, 1);
+
+    resolveEvidence({outcome: 'accepted', effect: 'accepted', receipt: {receiptId: 'late-acceptance'}});
+    await waitUntil(async () => !(await fixture.store.countRecords('attempts', {active: true})));
+
+    const settledDelivery = await fixture.store.getRecord('deliveries', delivery.deliveryId);
+
+    assert.equal(settledDelivery.state, 'failed');
+    assert.equal(settledDelivery.acceptanceReceipt.receiptId, 'late-acceptance');
+
+    const unsafeRetry = await scheduler.execute('retryDelivery', {
+      ...retryInput, requestId: 'retry-settled', expectedDeliveryRevision: settledDelivery.deliveryRevision,
+      allowPossibleDuplicate: false,
+    }, fixture.store);
+
+    assert.equal(unsafeRetry.error?.code, 'UNSAFE_RETRY');
+  } finally {
+    resolveEvidence?.({outcome: 'uncertain', effect: 'possible'});
+    await engine.stop();
+  }
+});
+
+test.test('SQLite admission excludes an active attempt for the same delivery under allow overlap', async (context) => {
+  const fixture = await createFixture(context);
+  const delivery = buildDelivery('delivery', 'schedule', 1);
+
+  delivery.policies.overlap = 'allow';
+  delivery.policies.maxConcurrentDeliveries = 2;
+  await seedEngine(fixture, [buildSchedule('schedule', 1)], [delivery]);
+
+  const owner = await fixture.store.acquireLease({ownerId: 'engine', now});
+  const attempt = {
+    attemptId: 'prior-attempt', position: '1', deliveryId: delivery.deliveryId,
+    _scheduleId: delivery.scheduleId, ownerEpoch: owner.ownerEpoch, settledAt: null,
+    deadlineAt: '2027-02-01T00:00:30.000Z',
+  };
+
+  await fixture.store.commitManagement({changes: {attempts: [attempt]}});
+
+  const admission = await fixture.store.admitAttempt({owner, now, changes: {
+    deliveries: [{...delivery, state: 'inFlight', lastAttemptId: 'next-attempt'}],
+    attempts: [{...attempt, attemptId: 'next-attempt', position: '2'}],
+  }});
+
+  assert.equal(admission.committed, false);
+  assert.equal(await fixture.store.getRecord('attempts', 'next-attempt'), null);
+  assert.equal((await fixture.store.getRecord('deliveries', delivery.deliveryId)).state, 'waiting');
+  await fixture.store.releaseLease(owner);
+});
+
+for (const replayCase of [
+  {name: 'before horizon', elapsedMilliseconds: 999, invokes: true},
+  {name: 'exact horizon', elapsedMilliseconds: 1000, invokes: false},
+  {name: 'after horizon', elapsedMilliseconds: 1001, invokes: false},
+  {name: 'explicit duplicate risk', elapsedMilliseconds: 1001, invokes: true, allowPossibleDuplicate: true},
+  {name: 'always policy', elapsedMilliseconds: 1001, invokes: true, uncertainRetry: 'always'},
+  {name: 'known no effect', elapsedMilliseconds: 1001, invokes: true, uncertainEffect: false},
+  {name: 'repeat safe', elapsedMilliseconds: 1001, invokes: true, replaySafety: {mode: 'repeatSafe'}},
+  {name: 'unbounded deduplication', elapsedMilliseconds: 1001, invokes: true, replaySafety: {mode: 'deduplicated', horizonMs: null}},
+]) {
+  test.test(`final invocation replay check: ${replayCase.name}`, async (context) => {
+    let elapsedMilliseconds = 900;
+    const fixture = await createFixture(context, {}, {fault: (point) => {
+      if (point === 'admission:afterCommit') elapsedMilliseconds = replayCase.elapsedMilliseconds;
+    }});
+    const delivery = buildDelivery('delivery', 'schedule', 1);
+
+    delivery.state = 'retrying';
+    delivery.firstAttemptAt = now;
+    delivery.attemptCount = '1';
+    delivery.uncertainEffect = replayCase.uncertainEffect ?? true;
+    delivery.action.replaySafety = replayCase.replaySafety ?? {mode: 'deduplicated', horizonMs: 1000};
+    delivery.policies.retry.uncertainRetry = replayCase.uncertainRetry ?? 'ifSafe';
+    delivery.retryCampaign = {allowPossibleDuplicate: replayCase.allowPossibleDuplicate ?? false};
+    await seedEngine(fixture, [buildSchedule('schedule', 1)], [delivery]);
+
+    let invocationCount = 0;
+    const runtime = buildRuntime({
+      clock: {now: () => Date.parse(now) + elapsedMilliseconds, monotonicNow: () => elapsedMilliseconds},
+      adapter: async () => {
+        invocationCount += 1;
+        return {outcome: 'accepted', effect: 'accepted'};
+      },
+    });
+    const engine = await startEngineSession(fixture.store, runtime, {step: true, maximumAttempts: 1});
+    const result = await engine.completion;
+    const attempts = await fixture.store.getDeliveryAttempts(delivery.deliveryId);
+
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal(invocationCount, replayCase.invokes ? 1 : 0);
+    assert.equal(attempts[0].outcome, replayCase.invokes ? 'accepted' : 'canceledBeforeInvocation');
+    assert.equal(attempts[0].effect, replayCase.invokes ? 'accepted' : 'none');
+    assert.equal((await fixture.store.getRecord('deliveries', delivery.deliveryId)).state, replayCase.invokes ? 'accepted' : 'held');
+    assert.equal((await fixture.store.getRecord('deliveries', delivery.deliveryId)).uncertainEffect, delivery.uncertainEffect);
+  });
+}
+
+test.test('one bounded step dispatches a latest range materialized after its queue scan wrapped', {skip: typeof Temporal === 'undefined'}, async (context) => {
+  const fixture = await createFixture(context, {admissionBatchSize: 1});
+  const schedule = buildSchedule('schedule', 1);
+
+  schedule.effectiveAt = now;
+  schedule.exhausted = false;
+  schedule.definition = {
+    time: {kind: 'interval', everyMs: 60000, anchorAt: now},
+    policies: structuredClone(defaultPolicies), payload: {}, destination: {},
+  };
+  schedule.evaluation = {
+    nextNominalAt: '2027-02-01T00:01:00.000Z', completedThrough: null,
+    rangeInProgress: null, cutoffAt: now, blockReason: null, backlogSince: null,
+  };
+  await seedEngine(fixture, [schedule], []);
+
+  let elapsedMilliseconds = 60000;
+  let invocationCount = 0;
+  const runtime = buildRuntime({
+    clock: {now: () => Date.parse(now) + elapsedMilliseconds, monotonicNow: () => performance.now()},
+    adapter: async () => {
+      invocationCount += 1;
+      return {outcome: 'accepted', effect: 'accepted'};
+    },
+  });
+  const firstEngine = await startEngineSession(fixture.store, runtime, {step: true, maximumAttempts: 1});
+  const firstResult = await firstEngine.completion;
+
+  assert.equal(firstResult.data.attemptsStarted, 1);
+  elapsedMilliseconds = 300000;
+
+  const nextEngine = await startEngineSession(fixture.store, runtime, {step: true, maximumAttempts: 1});
+  const nextResult = await nextEngine.completion;
+  const deliveries = await fixture.store.getScheduleDeliveries(schedule.scheduleId);
+
+  assert.equal(nextResult.ok, true, JSON.stringify(nextResult.error));
+  assert.equal(nextResult.data.stoppedReason, 'attemptLimit');
+  assert.equal(nextResult.data.attemptsStarted, 1);
+  assert.equal(invocationCount, 2);
+  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries[1].representedCount, '4');
+  assert.equal(deliveries[1].state, 'accepted');
+});
+
+test.test('short engine sessions rotate calendar refresh without scanning canceled history or starving dispatch', async (context) => {
+  const fixture = await createFixture(context);
+  const tombstones = Array.from({length: 2000}, (unused, index) => buildSchedule(`canceled-${index}`, index + 1, 'canceled'));
+  const calendars = Array.from({length: 3}, (unused, index) => ({
+    ...buildSchedule(`calendar-${index}`, 2001 + index, 'paused'),
+    definition: {
+      time: {kind: 'calendar', timeZone: 'UTC', hour: 8, minute: 0, second: 0, gap: 'skip', fold: 'earlier'},
+      policies: structuredClone(defaultPolicies),
+    },
+  }));
+  const healthySchedule = buildSchedule('healthy', 2004);
+  const deliveries = Array.from({length: 3}, (unused, index) => buildDelivery(`ready-${index}`, healthySchedule.scheduleId, index + 1));
+
+  await seedEngine(fixture, [...tombstones, ...calendars, healthySchedule], deliveries);
+
+  let elapsedMilliseconds = 0;
+  const storeContext = Object.create(fixture.store);
+
+  storeContext.scanRecords = async (...arguments_) => {
+    elapsedMilliseconds += 100;
+    return fixture.store.scanRecords(...arguments_);
+  };
+  storeContext.getCalendarSchedules = async (options) => {
+    elapsedMilliseconds += 100;
+    return fixture.store.getCalendarSchedules(options);
+  };
+  const runtime = buildRuntime({clock: {now: () => Date.parse(now), monotonicNow: () => elapsedMilliseconds}});
+
+  for (let index = 0; index < 3; index += 1) {
+    elapsedMilliseconds = 0;
+
+    const engine = await startEngineSession(storeContext, runtime, {step: true, maximumAttempts: 1, deadlineAt: 150});
+    const result = await engine.completion;
+
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal(result.data.attemptsStarted, 1);
+    assert.equal(result.data.stoppedReason, 'attemptLimit');
+    assert.equal((await fixture.store.getLease()).lastCalendarRefreshPosition, String(2001 + index));
+  }
+
+  assert.equal(await fixture.store.countRecords('deliveries', {states: ['accepted']}), 3);
+  assert.deepEqual((await fixture.store.getCalendarSchedules({upperPosition: '2004'})).map((schedule) => schedule.scheduleId), calendars.map((schedule) => schedule.scheduleId));
+});
+
+async function createFixture(context, settings = {}, storeOptions = {}) {
   const temporaryDirPath = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-schedules-review-case-'));
   const databaseFilePath = path.join(temporaryDirPath, 'instance.sqlite');
   const instance = {
     instanceId: 'review', storageFormat, storageDriver: 'sqlite', createdAt: old,
     controlRevision: '1', historyId: 'review-history', _cursorSecret: 'review-secret', settings: {...defaultsSettings, ...settings},
   };
-  const store = await createSqliteStore({databaseFilePath, instance});
+  const store = await createSqliteStore({databaseFilePath, instance, ...storeOptions});
 
   context.after(async () => {
     await store.close();

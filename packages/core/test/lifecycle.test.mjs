@@ -67,6 +67,67 @@ test.test("seeded exponential backoff applies jitter after the cap", () => {
   assert.equal(settlement.delivery.nextAttemptAt, "2026-12-15T10:02:30.000Z");
 });
 
+test.test("an older attempt result preserves evidence without changing the current attempt state", () => {
+  const delivery = createDelivery({lastAttemptId: "new-attempt", _manualReady: true});
+  const settlement = settleDelivery(delivery, schedule, attempt, {
+    outcome: "accepted", effect: "accepted", receipt: {receiptId: "old-receipt"},
+  }, now, () => 0);
+
+  assert.equal(settlement.delivery.state, "inFlight");
+  assert.equal(settlement.delivery.lastAttemptId, "new-attempt");
+  assert.equal(settlement.delivery._manualReady, true);
+  assert.equal(settlement.attempt.staleResult, true);
+  assert.equal(settlement.attempt.effect, "accepted");
+  assert.equal(settlement.delivery.acceptanceReceipt.receiptId, "old-receipt");
+});
+
+for (const effect of ["none", "possible", "accepted"]) {
+  for (const previousUncertainty of [false, true]) {
+    test.test(`terminal pending effect ${effect} resolves without erasing older uncertainty ${previousUncertainty}`, () => {
+      const delivery = createDelivery({
+        state: "failed", lastAttemptId: attempt.attemptId, uncertainEffect: true,
+        _pendingEffectAttemptId: previousUncertainty ? null : attempt.attemptId,
+        action: {replaySafety: {mode: "unproven"}},
+      });
+      const settlement = settleDelivery(delivery, schedule, attempt, {
+        outcome: effect === "accepted" ? "accepted" : "retryableFailure", effect,
+      }, now, () => 0);
+
+      assert.equal(settlement.delivery.state, "failed");
+      assert.equal(settlement.delivery.uncertainEffect, previousUncertainty || effect === "possible");
+      assert.equal(canReplay(settlement.delivery, now), !previousUncertainty && effect === "none");
+      assert.equal(settlement.delivery._pendingEffectAttemptId, undefined);
+    });
+  }
+}
+
+test.test("late acceptance without a receipt still requires replay safety", () => {
+  const delivery = createDelivery({retryDeadlineAt: later, action: {replaySafety: {mode: "unproven"}}});
+  const settlement = settleDelivery(delivery, schedule, attempt, {outcome: "accepted", effect: "accepted"}, later, () => 0);
+
+  assert.equal(settlement.delivery.state, "failed");
+  assert.equal(settlement.delivery.uncertainEffect, false);
+  assert.equal(canReplay(settlement.delivery, later), false);
+  assert.equal(canReplay({...settlement.delivery, retryCampaign: {allowPossibleDuplicate: true}}, later), true);
+});
+
+test.test("stale possible evidence survives a current attempt resolving pending ambiguity", () => {
+  const delivery = createDelivery({
+    state: "failed", lastAttemptId: attempt.attemptId, uncertainEffect: true,
+    _pendingEffectAttemptId: attempt.attemptId, action: {replaySafety: {mode: "unproven"}},
+  });
+  const staleSettlement = settleDelivery(delivery, schedule, {...attempt, attemptId: "older-attempt"}, {
+    outcome: "uncertain", effect: "possible",
+  }, now, () => 0);
+  const currentSettlement = settleDelivery(staleSettlement.delivery, schedule, attempt, {
+    outcome: "retryableFailure", effect: "none",
+  }, now, () => 0);
+
+  assert.equal(staleSettlement.attempt.staleResult, true);
+  assert.equal(currentSettlement.delivery.uncertainEffect, true);
+  assert.equal(canReplay(currentSettlement.delivery, now), false);
+});
+
 function createDelivery(overrides = {}) {
   const defaultRetry = { maxAttempts: null, uncertainRetry: "ifSafe", initialBackoffMs: 1000, maxBackoffMs: 300000 };
 

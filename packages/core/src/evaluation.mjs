@@ -91,7 +91,56 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
 
   const commit = await store.commitEvaluation(plan);
 
-  return { ...commit, progressed: visited > 0 || completed, capacityBlocked };
+  return {
+    ...commit, progressed: visited > 0 || completed, capacityBlocked,
+    materializedQueuePosition: commit.committed && additional > 0 ? plan.counters.queue : null,
+  };
+}
+
+export async function refreshCalendarSchedule(store, schedule, instance, owner, runtime, now) {
+  if (!schedule || schedule.retired || schedule.state === "canceled" || schedule.definition.time.kind !== "calendar") {
+    return { committed: false, progressed: false, configurationBlocked: false, skipped: true };
+  }
+
+  const plan = {
+    now, owner, expectations: [{ collection: "instance", token: instance._token }], changes: {},
+    reconciliation: { lastCalendarRefreshPosition: schedule.position },
+  };
+  const nextSchedule = structuredClone(schedule);
+  const range = schedule.evaluation.rangeInProgress;
+  let configurationBlocked = false;
+
+  addExpectation(plan, "schedules", schedule.scheduleId, schedule);
+
+  try {
+    const selected = getNext(schedule, instance, range?.lastVisited ?? schedule.evaluation.completedThrough, runtime);
+
+    // A partial range's due time represents unfinished work at its pinned cutoff.
+    // Refreshing future zone mappings must not replace that durable trigger.
+    if (!range) {
+      nextSchedule.evaluation.nextNominalAt = selected?.scheduledAt ?? null;
+      nextSchedule.evaluation.backlogSince = selected && selected.scheduledAt <= now ? schedule.evaluation.backlogSince ?? selected.scheduledAt : null;
+    }
+
+    nextSchedule.nextNominalAt = nextSchedule.evaluation.nextNominalAt;
+    nextSchedule.exhausted = !range && !selected;
+
+    if (nextSchedule.evaluation.blockReason === "configurationBlocked") nextSchedule.evaluation.blockReason = null;
+
+    delete nextSchedule._evaluationFailure;
+  } catch (error) {
+    if (!["INVALID_INPUT", "LIMIT_EXCEEDED", "CAPABILITY_UNSUPPORTED"].includes(error.code)) throw error;
+
+    configurationBlocked = true;
+    nextSchedule.evaluation.blockReason = "configurationBlocked";
+    nextSchedule._evaluationFailure = { code: error.code, message: String(error.message).slice(0, 1024), observedAt: now };
+  }
+
+  addChange(plan, "schedules", nextSchedule);
+
+  const commit = await store.commitEvaluation(plan);
+
+  return { ...commit, progressed: commit.committed, configurationBlocked, skipped: false };
 }
 
 function getNext(schedule, instance, completedThrough, runtime) {

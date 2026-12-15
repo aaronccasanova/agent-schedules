@@ -24,6 +24,7 @@ export async function executeCommand(config, envelope, context = {}) {
     clock,
     signal: context.signal,
     deadlineAt,
+    replaySafetyDeadlineAt: context.replaySafetyDeadlineAt == null ? null : Date.parse(context.replaySafetyDeadlineAt),
     monotonicDeadlineAt: admittedMonotonicAt + attemptTimeoutMs,
     secrets: [],
     startedAt: null,
@@ -36,7 +37,8 @@ export async function executeCommand(config, envelope, context = {}) {
   try {
     commandConfig = validateCommandConfig(config);
 
-    if (!Number.isFinite(deadlineAt) || !Number.isFinite(execution.monotonicDeadlineAt)) {
+    if (!Number.isFinite(deadlineAt) || !Number.isFinite(execution.monotonicDeadlineAt)
+      || (execution.replaySafetyDeadlineAt !== null && !Number.isFinite(execution.replaySafetyDeadlineAt))) {
       throw new TypeError("Command attempt deadline is invalid.");
     }
 
@@ -358,6 +360,7 @@ function getInterruption(execution) {
   if (execution.signal?.aborted) return "COMMAND_ABORTED";
 
   if (execution.clock.now() >= execution.deadlineAt || execution.clock.monotonicNow() >= execution.monotonicDeadlineAt) return "COMMAND_TIMEOUT";
+  if (execution.startedAt === null && execution.replaySafetyDeadlineAt !== null && execution.clock.now() >= execution.replaySafetyDeadlineAt) return "REPLAY_SAFETY_EXPIRED";
 
   return null;
 }

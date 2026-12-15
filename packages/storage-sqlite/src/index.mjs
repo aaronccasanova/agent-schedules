@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
 
-export const storageFormat = "agent-schedules/sqlite-2";
+export const storageFormat = "agent-schedules/sqlite-3";
 
 const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
@@ -86,6 +86,8 @@ export async function createSqliteStore(options) {
       );
       CREATE INDEX records_position ON records(collection,length(position),position);
       CREATE INDEX schedules_due ON records(collection,state,due_at);
+      CREATE INDEX calendar_refresh ON records(length(position),position)
+        WHERE collection='schedules' AND state!='canceled' AND json_extract(body,'$.definition.time.kind')='calendar';
       CREATE INDEX deliveries_schedule ON records(collection,schedule_id,state,length(position),position);
       CREATE INDEX attempts_delivery ON records(collection,delivery_id,active);
       CREATE INDEX attempts_active ON records(collection,active,due_at);
@@ -216,6 +218,13 @@ function createStore(database, options) {
     async getActiveAttempts() {
       return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
     },
+    async getCalendarSchedules({ afterPosition = "0", upperPosition, limit = 100 }) {
+      return database.prepare(`SELECT body,token FROM records INDEXED BY calendar_refresh
+        WHERE collection='schedules' AND state!='canceled' AND json_extract(body,'$.definition.time.kind')='calendar'
+        AND (length(position)>length(?) OR (length(position)=length(?) AND position>?))
+        AND (length(position)<length(?) OR (length(position)=length(?) AND position<=?))
+        ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, upperPosition, upperPosition, upperPosition, limit).map(parseRecord);
+    },
     async getDueSchedules({ now, afterPosition = "0", limit = 100 }) {
       const select = (position) => database.prepare(`SELECT body,token FROM records WHERE collection='schedules' AND state='enabled' AND due_at <= ?
         AND COALESCE(json_extract(body,'$.evaluation.blockReason'),'')!='configurationBlocked'
@@ -302,6 +311,7 @@ function createStore(database, options) {
         if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return false;
         if (delivery.expiresAt && delivery.expiresAt <= now) return false;
         if (delivery.retryDeadlineAt && delivery.retryDeadlineAt <= now) return false;
+        if (attempt._replaySafetyDeadlineAt && attempt._replaySafetyDeadlineAt <= now) return false;
 
         return true;
       });
@@ -342,8 +352,10 @@ function commitPlan(database, options, family, plan) {
       const schedule = readRecord(database, "schedules", delivery.scheduleId);
       const activeCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1").get().count;
       const scheduleActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND schedule_id=?").get(schedule.scheduleId).count;
+      const deliveryActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND delivery_id=?").get(delivery.deliveryId).count;
       const recentDispatchCount = database.prepare("SELECT count(*) AS count FROM dispatches WHERE admitted_at > ?").get(addTime(plan.now, -1000)).count;
 
+      if (deliveryActiveCount) return { committed: false, conflict: true };
       if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries || recentDispatchCount >= instance.settings.dispatchesPerSecond) return { committed: false, capacity: true };
       if (schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration || !["waiting", "retrying"].includes(delivery.state)) return { committed: false, conflict: true };
       if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) return { committed: false, conflict: true };
@@ -381,7 +393,11 @@ function commitPlan(database, options, family, plan) {
     if (plan.reconciliation) {
       const lease = readLease(database);
 
-      writeLease(database, { ...lease, lastReconciliationAt: plan.now, lastSchedulePosition: plan.reconciliation.lastSchedulePosition ?? lease.lastSchedulePosition });
+      writeLease(database, {
+        ...lease, lastReconciliationAt: plan.now,
+        lastSchedulePosition: plan.reconciliation.lastSchedulePosition ?? lease.lastSchedulePosition,
+        lastCalendarRefreshPosition: plan.reconciliation.lastCalendarRefreshPosition ?? lease.lastCalendarRefreshPosition ?? "0",
+      });
     }
 
     return { committed: true, receipt: plan.receipt ?? null };

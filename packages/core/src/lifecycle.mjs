@@ -9,7 +9,7 @@ export function getReplaySafetyDeadline(delivery) {
 }
 
 export function canReplay(delivery, now) {
-  if (!delivery.uncertainEffect) return true;
+  if (!delivery.uncertainEffect && !delivery._effectAccepted) return true;
   if (delivery.policies.retry.uncertainRetry === "always" || delivery.retryCampaign?.allowPossibleDuplicate) return true;
   if (delivery.action.replaySafety.mode === "repeatSafe") return true;
   if (delivery.action.replaySafety.mode !== "deduplicated") return false;
@@ -48,10 +48,24 @@ export function settleDelivery(delivery, schedule, attempt, evidence, now, rando
   };
   const nextDelivery = {
     ...delivery, deliveryRevision: increment(delivery.deliveryRevision),
-    uncertainEffect: delivery.uncertainEffect || evidence.effect === "possible",
+    uncertainEffect: (delivery.uncertainEffect && delivery._pendingEffectAttemptId !== attempt.attemptId) || evidence.effect === "possible",
     acceptanceReceipt: evidence.receipt ?? delivery.acceptanceReceipt,
-    _manualReady: false,
+    _effectAccepted: delivery._effectAccepted || evidence.effect === "accepted",
   };
+
+  // New uncertainty from another attempt is independent of the pending result.
+  if (evidence.effect === "possible" && delivery._pendingEffectAttemptId !== attempt.attemptId) {
+    delete nextDelivery._pendingEffectAttemptId;
+  }
+
+  // An older result contributes evidence, never the current attempt's disposition.
+  if (delivery.lastAttemptId && delivery.lastAttemptId !== attempt.attemptId) {
+    return { delivery: nextDelivery, attempt: { ...settledAttempt, staleResult: true } };
+  }
+
+  delete nextDelivery._pendingEffectAttemptId;
+  nextDelivery._manualReady = false;
+
   const terminalGate = getTerminalGate(nextDelivery, schedule, now);
 
   if (terminalGate) return { delivery: { ...transitionDelivery(nextDelivery, terminalGate.state, now, terminalGate.reason), deliveryRevision: nextDelivery.deliveryRevision }, attempt: settledAttempt };
@@ -70,11 +84,16 @@ export function settleDelivery(delivery, schedule, attempt, evidence, now, rando
     nextDelivery.terminalAt = now;
     nextDelivery.blockReason = evidence.code ?? "permanentRejection";
   } else if (evidence.outcome === "canceledBeforeInvocation") {
-    nextDelivery.state = "waiting";
+    const mustHold = !canReplay(nextDelivery, now)
+      || (nextDelivery.uncertainEffect && nextDelivery.policies.retry.uncertainRetry === "hold");
+
+    nextDelivery.state = mustHold ? "held" : "waiting";
+    nextDelivery.blockReason = mustHold ? "uncertainEffect" : null;
     nextDelivery.nextAttemptAt = now;
   } else {
     const budgetGate = getTerminalGate(nextDelivery, schedule, now, { admission: true });
-    const mustHold = nextDelivery.uncertainEffect && (nextDelivery.policies.retry.uncertainRetry === "hold" || !canReplay(nextDelivery, now));
+    const mustHold = !canReplay(nextDelivery, now)
+      || (nextDelivery.uncertainEffect && nextDelivery.policies.retry.uncertainRetry === "hold");
 
     if (budgetGate) {
       nextDelivery.state = budgetGate.state;
