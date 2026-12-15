@@ -1,0 +1,511 @@
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as sqlite from "node:sqlite";
+
+export const storageFormat = "agent-schedules/sqlite-1";
+
+const collections = new Set([
+  "schedules", "actions", "actionHeads", "deliveries", "attempts",
+  "receipts", "retired", "dispositions",
+]);
+const unresolvedStates = ["waiting", "inFlight", "retrying", "blocked", "held"];
+
+/** Inspect through SQLite read-only mode before writable open. DB/WAL data stays unchanged; SQLite may create coordination sidecars. */
+export async function openSqliteStore(options) {
+  if (!fs.existsSync(options.databaseFilePath)) throw createError("INSTANCE_NOT_FOUND", "Instance database does not exist.");
+
+  const inspection = new sqlite.DatabaseSync(options.databaseFilePath, { readOnly: true });
+
+  try {
+    const format = inspection.prepare("SELECT value FROM metadata WHERE key = 'format'").get();
+
+    if (format?.value !== storageFormat) throw createError("FORMAT_UNSUPPORTED", "Unsupported stored format.");
+
+    const instance = JSON.parse(inspection.prepare("SELECT body FROM instance WHERE id = 1").get().body);
+
+    if (options.instanceId && instance.instanceId !== options.instanceId) throw createError("INSTANCE_MISMATCH", "Manifest and database identities differ.");
+    if (options.historyId && instance.historyId !== options.historyId) throw createError("INSTANCE_MISMATCH", "Manifest and database histories differ.");
+  } catch (error) {
+    if (error.code?.startsWith("INSTANCE_") || error.code === "FORMAT_UNSUPPORTED") throw error;
+
+    throw createError("FORMAT_UNSUPPORTED", "Database is not a supported Agent Schedules instance.");
+  } finally {
+    inspection.close();
+  }
+
+  const database = new sqlite.DatabaseSync(options.databaseFilePath);
+
+  try {
+    configureDatabase(database);
+
+    return createStore(database, options);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+/** Initialize an exclusively created file. The caller owns manifest publication and crash recovery. */
+export async function createSqliteStore(options) {
+  fs.mkdirSync(path.dirname(options.databaseFilePath), { recursive: true, mode: 0o700 });
+
+  if (options.resumeEmpty && fs.existsSync(options.databaseFilePath)) {
+    const inspection = new sqlite.DatabaseSync(options.databaseFilePath, { readOnly: true });
+
+    try {
+      const tables = inspection.prepare("SELECT count(*) AS count FROM sqlite_schema").get().count;
+
+      if (tables !== 0) throw createError("FORMAT_UNSUPPORTED", "Interrupted initialization contains unrecognized schema. It was preserved.");
+    } finally { inspection.close(); }
+  } else {
+    const databaseFileHandle = fs.openSync(options.databaseFilePath, "wx", 0o600);
+
+    fs.closeSync(databaseFileHandle);
+  }
+
+  const database = new sqlite.DatabaseSync(options.databaseFilePath);
+  let committing = false;
+  let committed = false;
+
+  try {
+    configureDatabase(database);
+    options.fault?.("initialization:beforeWrite");
+
+    database.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE instance (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, token TEXT NOT NULL);
+      CREATE TABLE counters (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, token TEXT NOT NULL);
+      CREATE TABLE lease (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+      CREATE TABLE records (
+        collection TEXT NOT NULL, id TEXT NOT NULL, position TEXT NOT NULL,
+        schedule_id TEXT, delivery_id TEXT, state TEXT, due_at TEXT, active INTEGER NOT NULL DEFAULT 0,
+        body TEXT NOT NULL, token TEXT NOT NULL,
+        PRIMARY KEY(collection,id)
+      );
+      CREATE INDEX records_position ON records(collection,length(position),position);
+      CREATE INDEX schedules_due ON records(collection,state,due_at);
+      CREATE INDEX deliveries_schedule ON records(collection,schedule_id,state,length(position),position);
+      CREATE INDEX attempts_delivery ON records(collection,delivery_id,active);
+      CREATE INDEX attempts_active ON records(collection,active,due_at);
+      CREATE INDEX deliveries_retention ON records(due_at,id)
+        WHERE collection='deliveries' AND state IN ('accepted','expired','failed','canceled');
+      CREATE INDEX receipts_retention ON records(due_at,id)
+        WHERE collection='receipts' AND state='retained';
+      CREATE INDEX schedules_retention ON records(due_at,id)
+        WHERE collection='schedules' AND state='canceled';
+      CREATE TABLE dispatches (attempt_id TEXT PRIMARY KEY, admitted_at TEXT NOT NULL);
+      CREATE INDEX dispatches_time ON dispatches(admitted_at);
+    `);
+
+    database.prepare("INSERT INTO metadata VALUES ('format', ?)").run(storageFormat);
+    database.prepare("INSERT INTO instance VALUES (1, ?, ?)").run(JSON.stringify(options.instance), crypto.randomUUID());
+    database.prepare("INSERT INTO counters VALUES (1, ?, ?)").run(JSON.stringify({ receipts: options.initialReceipt ? "1" : "0" }), crypto.randomUUID());
+    database.prepare("INSERT INTO lease VALUES (1, ?)").run(JSON.stringify({ ownerId: null, ownerEpoch: "0", leaseExpiresAt: null, lastHeartbeatAt: null, lastReconciliationAt: null, lastSchedulePosition: "0" }));
+
+    if (options.initialReceipt) writeRecord(database, "receipts", options.initialReceipt.requestId, options.initialReceipt);
+
+    options.fault?.("initialization:beforeCommit");
+    committing = true;
+    database.exec("COMMIT");
+    committed = true;
+    options.fault?.("initialization:afterCommit");
+
+    return createStore(database, options);
+  } catch (error) {
+    try { database.exec("ROLLBACK"); } catch {}
+    database.close();
+
+    if (committing || committed) {
+      error.code = "STORAGE_UNAVAILABLE";
+      error.outcome = "unknown";
+      error.retryable = true;
+      error.details = { statusQuery: { operation: "getMutationStatus", input: { requestId: options.initialReceipt?.requestId } } };
+    }
+
+    throw error;
+  }
+}
+
+function createStore(database, options) {
+  let closed = false;
+
+  const store = {
+    driver: "sqlite",
+    storageFormat,
+    databaseFilePath: options.databaseFilePath,
+    async close() {
+      if (closed) return;
+
+      closed = true;
+      database.close();
+    },
+    async getInstance() { return readSingleton(database, "instance"); },
+    async getCounters() { return readSingleton(database, "counters"); },
+    async getLease() { return readLease(database); },
+    async getRecord(collection, id) {
+      assertCollection(collection);
+
+      return readRecord(database, collection, id);
+    },
+    async getReceipt(requestId) { return readRecord(database, "receipts", requestId); },
+    async getUpperPosition(collection) {
+      assertCollection(collection);
+
+      return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
+    },
+    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100 } = {}) {
+      assertCollection(collection);
+
+      const upper = upperPosition ?? "9".repeat(100);
+
+      return database.prepare(`SELECT body,token FROM records WHERE collection = ?
+        AND (length(position) > length(?) OR (length(position) = length(?) AND position > ?))
+        AND (length(position) < length(?) OR (length(position) = length(?) AND position <= ?))
+        ORDER BY length(position),position LIMIT ?`).all(collection, afterPosition, afterPosition, afterPosition, upper, upper, upper, limit).map(parseRecord);
+    },
+    async getScheduleDeliveries(scheduleId, { unresolvedOnly = false, limit = 1000 } = {}) {
+      const stateClause = unresolvedOnly ? `AND state IN ('waiting','inFlight','retrying','blocked','held')` : "";
+
+      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND schedule_id=? ${stateClause}
+        ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(scheduleId, limit).map(parseRecord);
+    },
+    async getCoverageDeliveries(scheduleId, nominalAt) {
+      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND schedule_id=?
+        AND json_extract(body,'$.firstScheduledAt')<=? AND json_extract(body,'$.lastScheduledAt')>=?
+        ORDER BY length(position),position LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+    },
+    async getRetentionCandidates(collection, { before, now, limit }) {
+      const predicates = {
+        deliveries: "state IN ('accepted','expired','failed','canceled') AND due_at<? AND NOT EXISTS (SELECT 1 FROM records AS attempts WHERE attempts.collection='attempts' AND attempts.delivery_id=records.id AND attempts.active=1)",
+        receipts: "state='retained' AND due_at<=? AND json_extract(body,'$.recordedAt')<?",
+        schedules: "state='canceled' AND due_at<? AND COALESCE(json_extract(body,'$.retired'),0)=0 AND NOT EXISTS (SELECT 1 FROM records AS deliveries WHERE deliveries.collection='deliveries' AND deliveries.schedule_id=records.id)",
+      };
+
+      if (!predicates[collection]) throw createError("INTERNAL_ERROR", "Unsupported retention collection.");
+
+      const parameters = collection === "receipts" ? [now, before, limit] : [before, limit];
+
+      // Literal collection names let SQLite select the matching partial time index.
+      return database.prepare(`SELECT body,token FROM records INDEXED BY ${collection}_retention
+        WHERE collection='${collection}' AND ${predicates[collection]}
+        ORDER BY due_at,id LIMIT ?`).all(...parameters).map(parseRecord);
+    },
+    async getLastAttempt(scheduleId) {
+      return parseRecord(database.prepare(`SELECT body,token FROM records WHERE collection='attempts' AND schedule_id=?
+        ORDER BY length(position) DESC,position DESC LIMIT 1`).get(scheduleId));
+    },
+    async getDispositions(scheduleId, nominalAt) {
+      return database.prepare(`SELECT body,token FROM records WHERE collection='dispositions' AND schedule_id=?
+        AND json_extract(body,'$.firstSelection.scheduledAt')<=? AND json_extract(body,'$.lastSelection.scheduledAt')>=?
+        ORDER BY length(position),position LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+    },
+    async advanceDispatchCursor(owner, now, queuePosition) {
+      return transact(database, options, "dispatchCursor", () => {
+        const lease = assertOwner(database, owner, now);
+
+        writeLease(database, { ...lease, lastDeliveryPosition: queuePosition });
+      });
+    },
+    async getDeliveryAttempts(deliveryId, { limit = 1000 } = {}) {
+      return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND delivery_id=? ORDER BY length(position),position LIMIT ?").all(deliveryId, limit).map(parseRecord);
+    },
+    async getActiveAttempts() {
+      return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
+    },
+    async getDueSchedules({ now, afterPosition = "0", limit = 100 }) {
+      const select = (position) => database.prepare(`SELECT body,token FROM records WHERE collection='schedules' AND state='enabled' AND due_at <= ?
+        AND COALESCE(json_extract(body,'$.evaluation.blockReason'),'')!='configurationBlocked'
+        AND (length(position)>length(?) OR (length(position)=length(?) AND position>?)) ORDER BY length(position),position LIMIT ?`).all(now, position, position, position, limit).map(parseRecord);
+
+      const schedules = select(afterPosition);
+
+      return schedules.length ? schedules : select("0");
+    },
+    async getEligibleDeliveries({ now, afterQueuePosition = "0", limit = 100 }) {
+      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','retrying')
+        AND (due_at IS NULL OR due_at<=?)
+        AND (length(json_extract(body,'$.queuePosition'))>length(?) OR (length(json_extract(body,'$.queuePosition'))=length(?) AND json_extract(body,'$.queuePosition')>?))
+        ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(now, afterQueuePosition, afterQueuePosition, afterQueuePosition, limit).map(parseRecord);
+    },
+    async getRecoveryDeliveries({ afterPosition = "0", limit = 100 }) {
+      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held')
+        AND (length(position)>length(?) OR (length(position)=length(?) AND position>?)) ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, limit).map(parseRecord);
+    },
+    async countRecords(collection, { scheduleId, deliveryId, states, active } = {}) {
+      assertCollection(collection);
+
+      const clauses = ["collection=?"];
+      const parameters = [collection];
+
+      if (scheduleId !== undefined) { clauses.push("schedule_id=?"); parameters.push(scheduleId); }
+      if (deliveryId !== undefined) { clauses.push("delivery_id=?"); parameters.push(deliveryId); }
+      if (states) { clauses.push(`state IN (${states.map(() => "?").join(",")})`); parameters.push(...states); }
+      if (active !== undefined) { clauses.push("active=?"); parameters.push(active ? 1 : 0); }
+
+      return database.prepare(`SELECT count(*) AS count FROM records WHERE ${clauses.join(" AND ")}`).get(...parameters).count;
+    },
+    async getBacklog(now) {
+      return database.prepare("SELECT count(*) AS count,min(due_at) AS oldest FROM records WHERE collection='schedules' AND state='enabled' AND due_at<=?").get(now);
+    },
+    async getNextEvaluationAt() {
+      return database.prepare("SELECT min(due_at) AS dueAt FROM records WHERE collection='schedules' AND state='enabled'").get().dueAt;
+    },
+    async acquireLease({ ownerId, now, leaseMs = 10000 }) {
+      return transact(database, options, "acquireLease", () => {
+        const lease = readLease(database);
+
+        if (lease.ownerId && lease.leaseExpiresAt > now) throw createError("ENGINE_BUSY", "Another engine owns the instance.", true);
+
+        const nextLease = { ...lease, ownerId, ownerEpoch: (BigInt(lease.ownerEpoch) + 1n).toString(), lastHeartbeatAt: now, leaseExpiresAt: addTime(now, leaseMs) };
+
+        writeLease(database, nextLease);
+
+        return nextLease;
+      });
+    },
+    async renewLease(owner, now) {
+      return transact(database, options, "renewLease", () => {
+        const lease = assertOwner(database, owner, now);
+
+        lease.lastHeartbeatAt = now;
+        lease.leaseExpiresAt = addTime(now, 10000);
+        writeLease(database, lease);
+
+        return lease;
+      });
+    },
+    async releaseLease(owner) {
+      return transact(database, options, "releaseLease", () => {
+        const lease = readLease(database);
+
+        if (lease.ownerId !== owner.ownerId || lease.ownerEpoch !== owner.ownerEpoch) return false;
+
+        writeLease(database, { ...lease, ownerId: null, leaseExpiresAt: null });
+
+        return true;
+      });
+    },
+    async checkInvocation({ owner, attemptId, now }) {
+      return transact(database, options, "checkInvocation", () => {
+        assertOwner(database, owner, now);
+
+        const attempt = readRecord(database, "attempts", attemptId);
+        const delivery = attempt && readRecord(database, "deliveries", attempt.deliveryId);
+        const schedule = delivery && readRecord(database, "schedules", delivery.scheduleId);
+
+        if (!attempt || attempt.settledAt || attempt.ownerEpoch !== owner.ownerEpoch || attempt.deadlineAt <= now) return false;
+        if (!delivery || delivery.lastAttemptId !== attemptId || delivery.state !== "inFlight") return false;
+        if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return false;
+        if (delivery.expiresAt && delivery.expiresAt <= now) return false;
+        if (delivery.retryDeadlineAt && delivery.retryDeadlineAt <= now) return false;
+
+        return true;
+      });
+    },
+    async commitManagement(plan) { return commitPlan(database, options, "management", plan); },
+    async commitEvaluation(plan) { return commitPlan(database, options, "evaluation", plan); },
+    async admitAttempt(plan) { return commitPlan(database, options, "admission", plan); },
+    async settleAttempt(plan) { return commitPlan(database, options, "settlement", plan); },
+    async reconcileDeliveries(plan) { return commitPlan(database, options, "reconciliation", plan); },
+    async pruneHistory(plan) { return commitPlan(database, options, "retention", plan); },
+  };
+
+  return store;
+}
+
+function commitPlan(database, options, family, plan) {
+  return transact(database, options, family, () => {
+    if (plan.receipt) {
+      const receipt = readRecord(database, "receipts", plan.receipt.requestId);
+
+      if (receipt) return { committed: false, receipt };
+    }
+
+    if (plan.owner) assertOwner(database, plan.owner, plan.now);
+
+    for (const expectation of plan.expectations ?? []) {
+      const current = expectation.collection === "instance" || expectation.collection === "counters"
+        ? readSingleton(database, expectation.collection)
+        : readRecord(database, expectation.collection, expectation.id);
+
+      if ((current?._token ?? null) !== expectation.token) return { committed: false, conflict: true };
+    }
+
+    if (family === "admission") {
+      const instance = readSingleton(database, "instance");
+      const attempt = plan.changes.attempts[0];
+      const delivery = readRecord(database, "deliveries", attempt.deliveryId);
+      const schedule = readRecord(database, "schedules", delivery.scheduleId);
+      const activeCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1").get().count;
+      const scheduleActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND schedule_id=?").get(schedule.scheduleId).count;
+      const recentDispatchCount = database.prepare("SELECT count(*) AS count FROM dispatches WHERE admitted_at > ?").get(addTime(plan.now, -1000)).count;
+
+      if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries || recentDispatchCount >= instance.settings.dispatchesPerSecond) return { committed: false, capacity: true };
+      if (schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration || !["waiting", "retrying"].includes(delivery.state)) return { committed: false, conflict: true };
+      if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) return { committed: false, conflict: true };
+      if (delivery.expiresAt && delivery.expiresAt <= plan.now) return { committed: false, conflict: true };
+      if (delivery.retryDeadlineAt && delivery.retryDeadlineAt <= plan.now) return { committed: false, conflict: true };
+
+      database.prepare("DELETE FROM dispatches WHERE admitted_at <= ?").run(addTime(plan.now, -1000));
+      database.prepare("INSERT INTO dispatches VALUES (?,?)").run(attempt.attemptId, plan.now);
+    }
+
+    if (plan.capacity) {
+      const instance = readSingleton(database, "instance");
+      const unresolvedCount = countUnresolved(database);
+      const scheduleUnresolvedCount = countUnresolved(database, plan.capacity.scheduleId);
+
+      if (unresolvedCount + plan.capacity.additional > instance.settings.maxUnresolvedDeliveries || scheduleUnresolvedCount + plan.capacity.additional > instance.settings.maxUnresolvedDeliveriesPerSchedule) return { committed: false, capacity: true };
+    }
+
+    if (plan.instance) writeSingleton(database, "instance", plan.instance);
+    if (plan.counters) writeSingleton(database, "counters", plan.counters);
+
+    for (const [collection, records] of Object.entries(plan.changes ?? {})) {
+      assertCollection(collection);
+
+      for (const record of records) writeRecord(database, collection, getRecordId(collection, record), record);
+    }
+
+    for (const removal of plan.removals ?? []) {
+      assertCollection(removal.collection);
+      database.prepare("DELETE FROM records WHERE collection=? AND id=?").run(removal.collection, removal.id);
+    }
+
+    if (plan.receipt) writeRecord(database, "receipts", plan.receipt.requestId, plan.receipt);
+
+    if (plan.reconciliation) {
+      const lease = readLease(database);
+
+      writeLease(database, { ...lease, lastReconciliationAt: plan.now, lastSchedulePosition: plan.reconciliation.lastSchedulePosition ?? lease.lastSchedulePosition });
+    }
+
+    return { committed: true, receipt: plan.receipt ?? null };
+  });
+}
+
+function transact(database, options, name, callback) {
+  let began = false;
+  let committing = false;
+  let committed = false;
+
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    began = true;
+    options.fault?.(`${name}:beforeWrite`);
+
+    const value = callback();
+
+    options.fault?.(`${name}:beforeCommit`);
+    committing = true;
+    database.exec("COMMIT");
+    committed = true;
+    options.fault?.(`${name}:afterCommit`);
+
+    return value;
+  } catch (error) {
+    let rolledBack = false;
+
+    if (began && !committed) {
+      try { database.exec("ROLLBACK"); rolledBack = true; } catch {}
+    }
+
+    if (error.code?.startsWith("SQLITE") || error.code === "ERR_SQLITE_ERROR") {
+      const outcome = !began || (!committing && rolledBack) ? "noEffect" : "unknown";
+
+      throw createError("STORAGE_UNAVAILABLE", "SQLite operation failed. Inspect mutation status before retrying.", true, outcome);
+    }
+
+    if (committed) error.outcome = "unknown";
+
+    throw error;
+  }
+}
+
+function configureDatabase(database) {
+  database.exec("PRAGMA busy_timeout=100; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+}
+
+function readSingleton(database, collection) {
+  return parseRecord(database.prepare(`SELECT body,token FROM ${collection} WHERE id=1`).get());
+}
+
+function writeSingleton(database, collection, value) {
+  database.prepare(`UPDATE ${collection} SET body=?,token=? WHERE id=1`).run(serializeRecord(value), crypto.randomUUID());
+}
+
+function readRecord(database, collection, id) {
+  return parseRecord(database.prepare("SELECT body,token FROM records WHERE collection=? AND id=?").get(collection, id));
+}
+
+function parseRecord(row) {
+  return row ? { ...JSON.parse(row.body), _token: row.token } : null;
+}
+
+function serializeRecord(record) {
+  const stored = { ...record };
+
+  delete stored._token;
+
+  return JSON.stringify(stored);
+}
+
+function writeRecord(database, collection, id, record) {
+  const dueAt = collection === "schedules" ? record._canceledAt ?? record.evaluation?.nextNominalAt
+    : collection === "attempts" ? record.deadlineAt
+    : collection === "receipts" ? record.retainUntil
+    : record.terminalAt ?? record.nextAttemptAt;
+
+  database.prepare(`INSERT INTO records(collection,id,position,schedule_id,delivery_id,state,due_at,active,body,token) VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(collection,id) DO UPDATE SET position=excluded.position,schedule_id=excluded.schedule_id,delivery_id=excluded.delivery_id,state=excluded.state,due_at=excluded.due_at,active=excluded.active,body=excluded.body,token=excluded.token`).run(
+      collection, id, record.position ?? "0", record.scheduleId ?? record._scheduleId ?? null, record.deliveryId ?? null,
+      (collection === "receipts" ? (record.tombstone ? "retired" : "retained") : record.state) ?? null, dueAt ?? null, collection === "attempts" && !record.settledAt ? 1 : 0, serializeRecord(record), crypto.randomUUID(),
+    );
+}
+
+function getRecordId(collection, record) {
+  if (collection === "deliveries") return record.deliveryId;
+  if (collection === "actions") return `${record.actionId}@${record.actionRevision}`;
+  if (collection === "actionHeads") return record.actionId;
+  if (collection === "retired") return record.resourceId;
+  if (collection === "dispositions") return record.dispositionId;
+
+  return record[`${collection.slice(0, -1)}Id`] ?? record.requestId;
+}
+
+function readLease(database) {
+  return JSON.parse(database.prepare("SELECT body FROM lease WHERE id=1").get().body);
+}
+
+function writeLease(database, lease) {
+  database.prepare("UPDATE lease SET body=? WHERE id=1").run(JSON.stringify(lease));
+}
+
+function assertOwner(database, owner, now) {
+  const lease = readLease(database);
+
+  if (lease.ownerId !== owner.ownerId || lease.ownerEpoch !== owner.ownerEpoch || lease.leaseExpiresAt <= now) throw createError("ENGINE_BUSY", "Engine ownership is no longer valid.", true);
+
+  return lease;
+}
+
+function countUnresolved(database, scheduleId) {
+  const scheduleClause = scheduleId ? "AND schedule_id=?" : "";
+  const parameters = scheduleId ? [scheduleId] : [];
+
+  return database.prepare(`SELECT count(*) AS count FROM records WHERE collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held') ${scheduleClause}`).get(...parameters).count;
+}
+
+function assertCollection(collection) {
+  if (!collections.has(collection)) throw createError("INTERNAL_ERROR", "Unsupported storage collection.");
+}
+
+function addTime(instant, durationMs) {
+  return new Date(Date.parse(instant) + durationMs).toISOString();
+}
+
+function createError(code, message, retryable = false, outcome = "noEffect") {
+  return Object.assign(new Error(message), { code, retryable, outcome });
+}

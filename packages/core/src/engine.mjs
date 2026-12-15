@@ -1,0 +1,374 @@
+import { addChange, addExpectation, addTime, buildResult, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
+import { evaluateSchedule } from "./evaluation.mjs";
+import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
+import { observeEngine } from "./observations.mjs";
+
+export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
+  const owner = await store.acquireLease({ ownerId: createId(), now: getNow(runtime.clock) });
+  const active = new Map();
+  const uncertainAttemptIds = new Set();
+  let stopRequested = false;
+  let attemptsStarted = 0;
+  let attemptsSettled = 0;
+  let stoppedReason = "stopped";
+  let heartbeatAt = runtime.clock.monotonicNow();
+  let recoveryPosition = "0";
+  let dispatchPosition = owner.lastDeliveryPosition ?? "0";
+  let dispatchWrapped = dispatchPosition === "0";
+  const dispatchStartingPosition = dispatchPosition;
+  let stopDeadline = Infinity;
+
+  const started = buildResult("getEngineStatus", {}, (await store.getInstance()).instanceId, getNow(runtime.clock), await observeEngine(store, getNow(runtime.clock)));
+  const completion = runLoop();
+
+  return {
+    started,
+    completion,
+    stop() {
+      if (!stopRequested) {
+        stopRequested = true;
+        stopDeadline = runtime.clock.monotonicNow() + 5000;
+      }
+
+      return completion;
+    },
+  };
+
+  async function runLoop() {
+    let failure = null;
+
+    try {
+      while (true) {
+        const now = getNow(runtime.clock);
+        const monotonicNow = runtime.clock.monotonicNow();
+
+        if (monotonicNow - heartbeatAt >= 2000) {
+          await store.renewLease(owner, now);
+          heartbeatAt = monotonicNow;
+        }
+
+        if (monotonicNow >= deadlineAt) {
+          stopRequested = true;
+          stopDeadline = monotonicNow;
+          stoppedReason = "deadline";
+        }
+
+        if (stopRequested && (!active.size || monotonicNow >= stopDeadline)) break;
+
+        const instance = await store.getInstance();
+
+        await recoverAttempts(now);
+        recoveryPosition = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
+
+        let progressed = false;
+
+        if (!stopRequested && attemptsStarted < maximumAttempts) {
+          const lease = await store.getLease();
+          const schedules = await store.getDueSchedules({ now, afterPosition: lease.lastSchedulePosition, limit: 1 });
+
+          if (schedules[0]) {
+            const evaluation = await evaluateScheduleSafely(store, schedules[0], instance, owner, runtime, now);
+
+            progressed = evaluation.committed && evaluation.progressed && !evaluation.capacityBlocked;
+          }
+
+          let eligible = await store.getEligibleDeliveries({ now, afterQueuePosition: dispatchPosition, limit: instance.settings.admissionBatchSize });
+
+          if (!eligible.length && !dispatchWrapped) {
+            dispatchPosition = "0";
+            dispatchWrapped = true;
+            eligible = await store.getEligibleDeliveries({ now, afterQueuePosition: dispatchPosition, limit: instance.settings.admissionBatchSize });
+          }
+
+          let scanned = 0;
+
+          for (const delivery of eligible) {
+            if (attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
+
+            if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchStartingPosition)) break;
+
+            dispatchPosition = delivery.queuePosition;
+            scanned += 1;
+
+            const admission = await admitDelivery(store, delivery, instance, owner, runtime, now);
+
+            if (!admission) continue;
+
+            attemptsStarted += 1;
+            progressed = true;
+
+            const controller = new AbortController();
+            const invocation = { controller, admittedMonotonicAt: runtime.clock.monotonicNow(), promise: null };
+
+            active.set(admission.attempt.attemptId, invocation);
+            invocation.promise = invokeDelivery(admission, invocation).finally(() => active.delete(admission.attempt.attemptId));
+          }
+
+          if (scanned) await store.advanceDispatchCursor(owner, now, dispatchPosition);
+          if (scanned === instance.settings.admissionBatchSize || (step && !dispatchWrapped && scanned > 0)) progressed = true;
+
+          if (!step && scanned < instance.settings.admissionBatchSize) {
+            dispatchPosition = "0";
+            dispatchWrapped = false;
+          }
+        }
+
+        if (step && !active.size && (!progressed || attemptsStarted >= maximumAttempts)) {
+          stoppedReason = attemptsStarted >= maximumAttempts ? "attemptLimit" : "noDueWork";
+          break;
+        }
+
+        await runtime.wait(progressed ? 0 : 25);
+      }
+    } catch (error) {
+      failure = error;
+      stoppedReason = error.code === "ENGINE_BUSY" ? "ownershipLost" : "error";
+    } finally {
+      for (const [attemptId, invocation] of active) {
+        uncertainAttemptIds.add(attemptId);
+        invocation.controller.abort();
+      }
+
+      // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
+      await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
+      await store.releaseLease(owner).catch(() => {});
+    }
+
+    const now = getNow(runtime.clock);
+    const instance = await store.getInstance();
+    const engine = await observeEngine(store, now);
+    const data = step ? {
+      attemptsStarted, attemptsSettled, uncertainAttemptIds: [...uncertainAttemptIds],
+      remainingDue: engine.unevaluatedScheduleCount > 0 || engine.unresolvedDeliveryCount > 0,
+      nextEvaluationAt: engine.nextEvaluationAt, stoppedReason, engine,
+    } : { engine, uncertainAttemptIds: [...uncertainAttemptIds] };
+    const result = buildResult(step ? "stepEngine" : "runEngine", {}, instance.instanceId, now, data, failure);
+
+    await onClose?.();
+
+    return result;
+  }
+
+  async function recoverAttempts(now) {
+    const attempts = await store.getActiveAttempts();
+
+    for (const attempt of attempts) {
+      const invocation = active.get(attempt.attemptId);
+      const delivery = await store.getRecord("deliveries", attempt.deliveryId);
+      const elapsed = invocation && runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= delivery.policies.retry.attemptTimeoutMs;
+
+      if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) continue;
+
+      invocation?.controller.abort();
+      if (step) uncertainAttemptIds.add(attempt.attemptId);
+
+      if (await settleEvidence(store, owner, attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement.", receipt: null }, runtime, now)) attemptsSettled += 1;
+    }
+  }
+
+  async function invokeDelivery(admission, invocation) {
+    try {
+      const mayInvoke = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+      let evidence;
+
+      if (!mayInvoke) {
+        evidence = { outcome: "canceledBeforeInvocation", effect: "none", startedAt: null, code: "ADMISSION_INVALIDATED", diagnostic: "Invocation was prevented by a final state check." };
+      } else {
+        runtime.fault?.("invocation:beforeEffect");
+        evidence = await runtime.adapter(admission.action.config, admission.envelope, {
+          signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
+          attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
+        });
+        runtime.fault?.("invocation:afterEffect");
+      }
+
+      const now = getNow(runtime.clock);
+      const elapsed = runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= admission.delivery.policies.retry.attemptTimeoutMs;
+
+      if ((now >= admission.attempt.deadlineAt || elapsed) && evidence.outcome !== "canceledBeforeInvocation") {
+        evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation result was observed after its deadline." };
+      }
+
+      if (step && evidence.outcome === "uncertain") uncertainAttemptIds.add(admission.attempt.attemptId);
+      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
+    } catch (error) {
+      if (step) uncertainAttemptIds.add(admission.attempt.attemptId);
+
+      if (error.code === "ENGINE_BUSY") {
+        stopRequested = true;
+        stoppedReason = "ownershipLost";
+        return;
+      }
+
+      await settleEvidence(store, owner, admission.attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." }, runtime, getNow(runtime.clock)).catch(() => {});
+    }
+  }
+}
+
+async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
+  let deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
+
+  if (!deliveries.length && afterPosition !== "0") deliveries = await store.getRecoveryDeliveries({ limit: instance.settings.admissionBatchSize });
+
+  for (const delivery of deliveries) {
+    const schedule = await store.getRecord("schedules", delivery.scheduleId);
+
+    if (schedule.state === "paused") continue;
+
+    const terminalGate = getTerminalGate(delivery, schedule, now, { admission: delivery.state !== "inFlight" });
+    const mustHold = delivery.state !== "inFlight" && delivery.uncertainEffect && (!canReplay(delivery, now) || (delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady));
+
+    if (!terminalGate && !mustHold) continue;
+    if (!terminalGate && delivery.state === "held" && delivery.blockReason === "uncertainEffect") continue;
+
+    const counters = await store.getCounters();
+    const plan = createPlan(await store.getInstance(), counters, now);
+
+    plan.owner = owner;
+    addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
+    addExpectation(plan, "schedules", schedule.scheduleId, schedule);
+    addChange(plan, "deliveries", transitionDelivery(delivery, terminalGate?.state ?? "held", now, terminalGate?.reason ?? "uncertainEffect"));
+    await store.reconcileDeliveries(plan);
+  }
+
+  return deliveries.at(-1)?.position ?? "0";
+}
+
+async function admitDelivery(store, delivery, instance, owner, runtime, now) {
+  const schedule = await store.getRecord("schedules", delivery.scheduleId);
+
+  if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return null;
+  if (getTerminalGate(delivery, schedule, now, { admission: true })) return null;
+  if (delivery.uncertainEffect && (!canReplay(delivery, now) || (delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady))) return null;
+
+  const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: instance.settings.maxUnresolvedDeliveriesPerSchedule + 1 });
+
+  if (delivery.policies.overlap !== "allow" && unresolved[0]?.deliveryId !== delivery.deliveryId) return null;
+
+  const counters = await store.getCounters();
+  const plan = createPlan(instance, counters, now);
+
+  plan.owner = owner;
+  addExpectation(plan, "schedules", schedule.scheduleId, schedule);
+  addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
+
+  const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
+  const firstAttemptAt = delivery.firstAttemptAt ?? now;
+  const nextDelivery = {
+    ...delivery, state: "inFlight", deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
+    firstAttemptAt, attemptCount: increment(delivery.attemptCount), lastAttemptId: createId(), blockReason: null,
+    retryDeadlineAt: delivery.retryDeadlineAt ?? (delivery.policies.retry.retryDurationMs === null ? null : addTime(firstAttemptAt, delivery.policies.retry.retryDurationMs)),
+    _manualReady: false,
+  };
+  const attempt = {
+    attemptId: nextDelivery.lastAttemptId, position: nextPosition(plan, "attempts"), deliveryId: delivery.deliveryId,
+    _scheduleId: delivery.scheduleId, attemptNumber: nextDelivery.attemptCount, ownerEpoch: owner.ownerEpoch,
+    admittedAt: now, startedAt: null, deadlineAt: addTime(now, delivery.policies.retry.attemptTimeoutMs), settledAt: null,
+    outcome: null, effect: "none", code: null, diagnostic: "", diagnosticTruncated: false, receipt: null, staleResult: false,
+  };
+  const envelope = buildCommandEnvelope(instance, nextDelivery, attempt);
+
+  addChange(plan, "deliveries", nextDelivery);
+  addChange(plan, "attempts", attempt);
+
+  const admission = await store.admitAttempt(plan);
+
+  if (!admission.committed) return null;
+
+  return { delivery: nextDelivery, attempt, action, envelope };
+}
+
+export function buildCommandEnvelope(instance, delivery, attempt) {
+  return {
+    format: "agent-schedules/command", instanceId: instance.instanceId, scheduleId: delivery.scheduleId,
+    definitionGeneration: delivery.definitionGeneration, deliveryId: delivery.deliveryId, attemptId: attempt.attemptId,
+    attemptNumber: attempt.attemptNumber, actionId: delivery.action.actionId, actionRevision: delivery.action.actionRevision,
+    scheduledAt: delivery.scheduledAt, firstScheduledAt: delivery.firstScheduledAt, lastScheduledAt: delivery.lastScheduledAt,
+    representedCount: delivery.representedCount, occurrenceCoverage: delivery.occurrenceCoverage,
+    destination: delivery.destination, payload: delivery.payload, acceptanceBoundary: delivery.acceptanceBoundary,
+    firstAttemptAt: delivery.firstAttemptAt, expiresAt: delivery.expiresAt, replaySafetyDeadlineAt: getReplaySafetyDeadline(delivery),
+    attemptDeadlineAt: attempt.deadlineAt,
+  };
+}
+
+async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
+  for (let retry = 0; retry < 20; retry += 1) {
+    const attempt = await store.getRecord("attempts", attemptId);
+
+    if (!attempt) return false;
+    if (attempt.settledAt) {
+      if (!evidence.receipt && evidence.effect !== "accepted") return false;
+
+      const delivery = await store.getRecord("deliveries", attempt.deliveryId);
+
+      if (!delivery) return false;
+
+      const instance = await store.getInstance();
+      const plan = createPlan(instance, await store.getCounters(), now);
+
+      plan.owner = owner;
+      addExpectation(plan, "attempts", attemptId, attempt);
+      addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
+      addChange(plan, "attempts", {
+        ...attempt, staleResult: true, receipt: evidence.receipt ?? attempt.receipt,
+        effect: evidence.effect === "accepted" ? "accepted" : attempt.effect,
+        _lateEvidence: [...(attempt._lateEvidence ?? []), { ...evidence, observedAt: now }].slice(-2),
+      });
+      addChange(plan, "deliveries", {
+        ...delivery, acceptanceReceipt: evidence.receipt ?? delivery.acceptanceReceipt,
+        deliveryRevision: increment(delivery.deliveryRevision),
+      });
+
+      const commit = await store.settleAttempt(plan);
+
+      if (commit.committed) return false;
+
+      continue;
+    }
+
+    const delivery = await store.getRecord("deliveries", attempt.deliveryId);
+    const schedule = await store.getRecord("schedules", delivery.scheduleId);
+    const instance = await store.getInstance();
+    const counters = await store.getCounters();
+    const plan = createPlan(instance, counters, now);
+
+    plan.owner = owner;
+    addExpectation(plan, "attempts", attemptId, attempt);
+    addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
+    addExpectation(plan, "schedules", schedule.scheduleId, schedule);
+
+    const settlement = settleDelivery(delivery, schedule, attempt, evidence, now, runtime.random);
+
+    addChange(plan, "attempts", settlement.attempt);
+    addChange(plan, "deliveries", settlement.delivery);
+
+    const commit = await store.settleAttempt(plan);
+
+    if (commit.committed) return true;
+
+    await runtime.yield();
+  }
+
+  throw createError("STORAGE_UNAVAILABLE", "Attempt settlement remained contended.", {}, true, "unknown");
+}
+
+async function evaluateScheduleSafely(store, schedule, instance, owner, runtime, now) {
+  try {
+    return await evaluateSchedule(store, schedule, instance, owner, runtime, now);
+  } catch (error) {
+    if (!["INVALID_INPUT", "LIMIT_EXCEEDED", "CAPABILITY_UNSUPPORTED"].includes(error.code)) throw error;
+
+    const plan = createPlan(instance, await store.getCounters(), now);
+
+    plan.owner = owner;
+    plan.reconciliation = { lastSchedulePosition: schedule.position };
+    addExpectation(plan, "schedules", schedule.scheduleId, schedule);
+    addChange(plan, "schedules", {
+      ...schedule,
+      evaluation: { ...schedule.evaluation, blockReason: "configurationBlocked" },
+      _evaluationFailure: { code: error.code, message: error.message, observedAt: now },
+    });
+
+    return { ...await store.commitEvaluation(plan), progressed: false, capacityBlocked: true };
+  }
+}

@@ -1,0 +1,34 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  packages/adapter-command: {}
+
+  packages/cli:
+    dependencies:
+      '@agent-schedules/adapter-command':
+        specifier: workspace:*
+        version: link:../adapter-command
+      '@agent-schedules/core':
+        specifier: workspace:*
+        version: link:../core
+      '@agent-schedules/storage-sqlite':
+        specifier: workspace:*
+        version: link:../storage-sqlite
+
+  packages/core:
+    dependencies:
+      '@agent-schedules/adapter-command':
+        specifier: workspace:*
+        version: link:../adapter-command
+      '@agent-schedules/storage-sqlite':
+        specifier: workspace:*
+        version: link:../storage-sqlite
+
+  packages/storage-sqlite: {}

@@ -1,0 +1,154 @@
+#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as url from "node:url";
+
+import { execute, parseJson, startEngine } from "../../core/src/index.mjs";
+
+const commands = {
+  build: "getBuild", schema: "getSchema", id: "generateId",
+  "instance create": "createInstance", "instance get": "getInstance", "instance configure": "updateInstanceSettings",
+  "action create": "createAction", "action update": "updateAction", "action get": "getAction", "action list": "listActions",
+  "schedule create": "createSchedule", "schedule update": "updateSchedule", "schedule metadata": "updateScheduleMetadata",
+  "schedule pause": "pauseSchedule", "schedule resume": "resumeSchedule", "schedule cancel": "cancelSchedule",
+  "schedule get": "getSchedule", "schedule list": "listSchedules", "schedule preview": "previewSchedule", "schedule inspect": "inspectSchedule",
+  "delivery get": "getDelivery", "delivery list": "listDeliveries", "delivery retry": "retryDelivery",
+  "attempt get": "getAttempt", "attempt list": "listAttempts", "mutation status": "getMutationStatus",
+  "engine status": "getEngineStatus", "engine step": "stepEngine", "engine run": "runEngine",
+  "definitions validate": "validateDefinitions", "definitions apply": "applyDefinitions", "history prune": "pruneHistory",
+};
+
+export async function main(arguments_ = process.argv.slice(2)) {
+  let operation = "unknown";
+
+  try {
+    if (arguments_.includes("--help") || !arguments_.length) {
+      process.stdout.write(`${renderHelp()}\n`);
+      return 0;
+    }
+
+    const parsed = parseArguments(arguments_);
+
+    operation = commands[parsed.command];
+
+    if (!operation) throw createInputError("Unknown command. Use --help for the complete operation list.");
+
+    const input = parsed.input === undefined ? {} : parseJson(readInput(parsed.input));
+    const context = { instanceManifestFilePath: parsed.instance ?? process.env.AGENT_SCHEDULES_INSTANCE };
+
+    if (parsed.deadlineMs !== undefined) context.deadlineMs = Number(parsed.deadlineMs);
+
+    if (operation !== "runEngine") {
+      const result = await execute(operation, input, context);
+
+      writeResult(result);
+
+      return getExitCode(result);
+    }
+
+    const engine = await startEngine(context, input);
+    let signalCode = null;
+    const stopForInterrupt = () => { signalCode ??= 130; void engine.stop(); };
+    const stopForTermination = () => { signalCode ??= 143; void engine.stop(); };
+
+    process.on("SIGINT", stopForInterrupt);
+    process.on("SIGTERM", stopForTermination);
+    writeResult(engine.started);
+
+    try {
+      const result = await engine.completion;
+
+      writeResult(result);
+
+      return signalCode ?? getExitCode(result);
+    } finally {
+      process.off("SIGINT", stopForInterrupt);
+      process.off("SIGTERM", stopForTermination);
+    }
+  } catch (error) {
+    const result = {
+      format: "agent-schedules/result", operation, instanceId: null, requestId: null, ok: false, data: null,
+      error: { code: error.code ?? "INTERNAL_ERROR", message: error.code ? error.message : "Command failed.", retryable: error.retryable ?? false, outcome: error.outcome ?? "noEffect", details: error.details ?? {} },
+      replayed: false, recordedAt: null, observedAt: new Date().toISOString(),
+    };
+
+    writeResult(result);
+
+    return getExitCode(result);
+  }
+}
+
+export function getExitCode(result) {
+  if (result.ok) return 0;
+  if (result.error.outcome === "unknown" || result.error.code === "INTERNAL_ERROR") return 5;
+  if (result.error.retryable) return 3;
+  if (["NOT_FOUND", "ALREADY_EXISTS", "SCHEDULE_CANCELED", "REVISION_CONFLICT", "REQUEST_CONFLICT", "REQUEST_RETIRED", "HISTORY_RETIRED", "DELIVERY_STATE_CONFLICT", "DELIVERY_EXPIRED", "RETRY_BUDGET_EXHAUSTED", "UNSAFE_RETRY", "CAPACITY_EXCEEDED"].includes(result.error.code)) return 4;
+
+  return 2;
+}
+
+function parseArguments(arguments_) {
+  const parsed = {};
+  const commandParts = [];
+  const names = { "--input": "input", "--instance": "instance", "--deadline-ms": "deadlineMs" };
+
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index];
+
+    if (!argument.startsWith("--")) {
+      commandParts.push(argument);
+      continue;
+    }
+
+    const name = names[argument];
+
+    if (!name || parsed[name] !== undefined || index + 1 >= arguments_.length) throw createInputError("Unknown, repeated, or incomplete flag.");
+
+    parsed[name] = arguments_[++index];
+  }
+
+  parsed.command = commandParts.join(" ");
+
+  return parsed;
+}
+
+function readInput(input) {
+  if (input !== "-" && !input.startsWith("@")) return input;
+  if (input !== "-" && !path.isAbsolute(input.slice(1))) throw createInputError("An input-file reference must use an absolute path.");
+
+  const fileHandle = input === "-" ? 0 : fs.openSync(input.slice(1), "r");
+  const content = Buffer.alloc(1048577);
+  let bytesRead = 0;
+
+  try {
+    while (bytesRead < content.length) {
+      const count = fs.readSync(fileHandle, content, bytesRead, content.length - bytesRead, null);
+
+      if (count === 0) break;
+
+      bytesRead += count;
+    }
+
+    if (bytesRead > 1048576) throw Object.assign(new Error("Input exceeds the 1 MiB byte limit."), { code: "LIMIT_EXCEEDED" });
+
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(content.subarray(0, bytesRead)); }
+    catch { throw createInputError("Input must contain valid UTF-8."); }
+  } finally {
+    if (fileHandle !== 0) fs.closeSync(fileHandle);
+  }
+}
+
+function writeResult(result) { process.stdout.write(`${JSON.stringify(result)}\n`); }
+
+function renderHelp() {
+  return [
+    "Agent Schedules", "", "Usage: agent-schedules <command> [--instance /absolute/manifest.json] [--input JSON|@/absolute/input.json|-] [--deadline-ms N]", "",
+    ...Object.entries(commands).map(([command, operation]) => `  ${command.padEnd(23)} ${operation}`), "",
+    "Every command accepts its full typed input through --input. Use schema to inspect JSON Schema 2020-12 inputs and results.",
+    "Instance selection: --instance, then AGENT_SCHEDULES_INSTANCE. Mutations require requestId. No shell profiles or services are installed.",
+  ].join("\n");
+}
+
+function createInputError(message) { return Object.assign(new Error(message), { code: "INVALID_INPUT" }); }
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === url.fileURLToPath(import.meta.url)) process.exitCode = await main();

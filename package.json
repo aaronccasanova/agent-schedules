@@ -1,0 +1,14 @@
+{
+  "name": "agent-schedules-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {"node": ">=26.15.0"},
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test packages/*/test/*.test.mjs tests/*.test.mjs",
+    "package:snapshot": "node scripts/package-snapshot.mjs",
+    "install:snapshot": "node scripts/install-snapshot.mjs"
+  }
+}
