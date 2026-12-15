@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 
 import { addTime, createError, deliveryStates, stripInternal, unresolvedStates } from "./common.mjs";
+import { getCoverageSelections } from "./coverage.mjs";
 import { compareSelections, getNextSelection } from "./recurrence.mjs";
 
 const scheduleSummaryFields = ["scheduleId", "position", "controlRevision", "definitionGeneration", "state", "exhausted", "metadata", "createdAt", "updatedAt", "effectiveAt", "action", "nextNominalAt", "pendingDeliveryCount", "retired"];
@@ -119,7 +120,7 @@ export async function readPage(store, operation, input, instance, now) {
   return { items, nextCursor: hasMore ? encodeCursor({ ...cursor, afterPosition }, instance) : null, upperPosition: cursor.upperPosition, evaluatedAt: now };
 }
 
-export async function inspectSchedule(store, input, schedule, now) {
+export async function inspectSchedule(store, input, schedule, now, runtime = {}) {
   const observation = await observeSchedule(store, schedule);
   const engine = await observeEngine(store, now);
   const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 100000 });
@@ -143,29 +144,38 @@ export async function inspectSchedule(store, input, schedule, now) {
   } : null;
 
   if (input.nominalAt && !schedule.retired) {
-    const selections = getSelectionsAt({ ...schedule, _instanceId: (await store.getInstance()).instanceId }, input.nominalAt);
     const coverageDeliveries = await store.getCoverageDeliveries(schedule.scheduleId, input.nominalAt);
-    const matching = coverageDeliveries.filter((delivery) => selections.some((selection) =>
-      delivery.definitionGeneration === schedule.definitionGeneration
-      && delivery._firstSelection && delivery._lastSelection
-      && compareSelections(selection, delivery._firstSelection) >= 0
-      && compareSelections(selection, delivery._lastSelection) <= 0));
     const dispositions = await store.getDispositions(schedule.scheduleId, input.nominalAt);
-    const recordedDisposition = dispositions.find((disposition) => selections.some((selection) =>
-      disposition.definitionGeneration === schedule.definitionGeneration
-      && compareSelections(selection, disposition.firstSelection) >= 0
-      && compareSelections(selection, disposition.lastSelection) <= 0));
-    const evaluated = selections.length > 0 && schedule.evaluation?.completedThrough
-      && selections.every((selection) => compareSelections(selection, schedule.evaluation.completedThrough) <= 0);
+    const instance = await store.getInstance();
+    const getRecordSelections = (record) => getCoverageSelections(record._coverage, input.nominalAt, {
+      instanceId: instance.instanceId, scheduleId: schedule.scheduleId, definitionGeneration: record.definitionGeneration,
+    });
+    const deliverySelections = coverageDeliveries.map((delivery) => ({ delivery, selections: getRecordSelections(delivery) }));
+    const dispositionSelections = dispositions.map((disposition) => ({ disposition, selections: getRecordSelections(disposition) }));
+    const durableSelections = [...deliverySelections.flatMap((entry) => entry.selections), ...dispositionSelections.flatMap((entry) => entry.selections)];
+    let currentSelections = [];
+
+    try { currentSelections = getSelectionsAt({ ...schedule, _instanceId: instance.instanceId }, input.nominalAt, runtime); }
+    catch (error) {
+      // A changed or unavailable current rule cannot erase already recorded history.
+      if (!durableSelections.length || !["INVALID_INPUT", "LIMIT_EXCEEDED", "CAPABILITY_UNSUPPORTED"].includes(error.code)) throw error;
+    }
+    const pendingSelections = getCoverageSelections(schedule._coverageInProgress, input.nominalAt, {
+      instanceId: instance.instanceId, scheduleId: schedule.scheduleId, definitionGeneration: schedule.definitionGeneration,
+    });
+    const selections = [...new Map([...durableSelections, ...pendingSelections, ...currentSelections].map((selection) => [selection.occurrenceId, selection])).values()];
+    const matching = deliverySelections.filter((entry) => entry.selections.length).map((entry) => entry.delivery);
+    const matchingLive = matching.filter((delivery) => !delivery._retired && !delivery._retiring);
+    const recordedDisposition = dispositionSelections.find((entry) => entry.selections.length)?.disposition;
 
     queriedOccurrence = {
       nominalAt: input.nominalAt,
-      status: !selections.length ? "notSelected" : matching.length || recordedDisposition ? "recorded" : evaluated ? "historyRetired" : "notEvaluated",
+      status: matchingLive.length || recordedDisposition ? "recorded" : matching.length ? "historyRetired" : selections.length ? "notEvaluated" : "notSelected",
       occurrenceIds: selections.slice(0, 100).map((selection) => selection.occurrenceId),
-      deliveryIds: matching.slice(0, 100).map((delivery) => delivery.deliveryId),
+      deliveryIds: [...new Set(matching.map((delivery) => delivery.deliveryId))].slice(0, 100),
       reason: recordedDisposition?.disposition === "expired" ? "expired" : reason,
-      more: matching.length > 100,
-      listQuery: matching.length > 100 ? { operation: "listDeliveries", input: { scheduleId: schedule.scheduleId } } : null,
+      more: matching.length > 100 || selections.length > 100 || coverageDeliveries.length === 200 || dispositions.length === 200,
+      listQuery: matching.length > 100 || selections.length > 100 || coverageDeliveries.length === 200 || dispositions.length === 200 ? { operation: "listDeliveries", input: { scheduleId: schedule.scheduleId } } : null,
     };
   }
 
@@ -216,18 +226,18 @@ function decodeCursor(value, instance, operation) {
   }
 }
 
-function getSelectionsAt(schedule, nominalAt) {
+function getSelectionsAt(schedule, nominalAt, runtime) {
   if (schedule.retired) return [];
 
-  const beforeNominal = addTime(nominalAt, -1);
+  const beforeNominal = nominalAt === "0000-01-01T00:00:00.000Z" ? nominalAt : addTime(nominalAt, -1);
   const cutoffAt = schedule.effectiveAt > beforeNominal ? schedule.effectiveAt : beforeNominal;
   const selections = [];
-  let completedThrough = null;
+  let completedThrough = schedule.evaluation?.rangeInProgress?.lastVisited ?? schedule.evaluation?.completedThrough ?? null;
 
   for (let index = 0; index < 100; index += 1) {
     const selection = getNextSelection(schedule.definition, {
       instanceId: schedule._instanceId, scheduleId: schedule.scheduleId,
-      definitionGeneration: schedule.definitionGeneration, cutoffAt, completedThrough,
+      definitionGeneration: schedule.definitionGeneration, cutoffAt, completedThrough, resolveZonedSelections: runtime.resolveZonedSelections,
     });
 
     if (!selection || selection.scheduledAt > nominalAt) break;

@@ -221,6 +221,43 @@ test.test("AS-035 signed pagination survives restart, excludes newer positions, 
   assert.equal((await fixture.execute("listDeliveries", { cursor: firstPage.nextCursor })).error.code, "CURSOR_INVALID");
 });
 
+test.test("AS-008/027 historical interiors survive zone changes, generation replacement, and retirement", { skip: !nativeRuntime }, async (context) => {
+  let mappingDeltaMs = 0;
+  const fixture = await createFixture(context, {
+    resolveZonedSelections: (time, localDate) => [{
+      scheduledAt: new Date(Date.parse(`${localDate}T08:00:00.000Z`) + mappingDeltaMs).toISOString(), branch: "unique",
+    }],
+    outcomes: [{ outcome: "blocked", effect: "none" }],
+  });
+
+  fixture.setTime("2027-01-01T00:00:00.000Z");
+  await fixture.createSchedule({ kind: "calendar", timeZone: "UTC", hour: 8, minute: 0 });
+  fixture.setTime("2027-01-05T09:00:00.000Z");
+  await fixture.call("stepEngine", {});
+
+  const query = { scheduleId: "schedule", nominalAt: "2027-01-03T08:00:00.000Z" };
+  const original = (await fixture.call("inspectSchedule", query)).queriedOccurrence;
+
+  assert.equal(original.status, "recorded");
+  assert.equal(original.occurrenceIds.length, 1);
+  mappingDeltaMs = 3600000;
+  fixture.restart();
+
+  assert.deepEqual((await fixture.call("inspectSchedule", query)).queriedOccurrence.occurrenceIds, original.occurrenceIds);
+  assert.equal((await fixture.call("inspectSchedule", { ...query, nominalAt: "2027-01-03T09:00:00.000Z" })).queriedOccurrence.status, "notSelected");
+
+  await fixture.call("updateSchedule", { requestId: "replace-time", scheduleId: "schedule", expectedControlRevision: "1", definition: fixture.definition({ kind: "interval", everyMs: 60000 }) });
+
+  assert.deepEqual((await fixture.call("inspectSchedule", query)).queriedOccurrence.occurrenceIds, original.occurrenceIds);
+  fixture.setTime("2027-02-10T00:00:00.000Z");
+  await fixture.call("pruneHistory", { requestId: "retire-history", before: "2027-02-10T00:00:00.000Z", maxRecords: 1000 });
+
+  const retired = (await fixture.call("inspectSchedule", query)).queriedOccurrence;
+
+  assert.equal(retired.status, "historyRetired");
+  assert.deepEqual(retired.occurrenceIds, original.occurrenceIds);
+});
+
 async function createFixture(context, options = {}) {
   const dirPath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-schedules-conformance-"));
   const manifestFilePath = path.join(dirPath, "instance.json");
@@ -230,6 +267,7 @@ async function createFixture(context, options = {}) {
   let now = Date.parse(baseTime);
   const schedulerOptions = {
     clock: { now: () => now, monotonicNow: () => performance.now() }, random: () => 0,
+    resolveZonedSelections: options.resolveZonedSelections,
     adapter: async (config, envelope) => {
       fs.appendFileSync(effectsFilePath, `${JSON.stringify(envelope)}\n`);
       options.onInvoke?.(envelope);

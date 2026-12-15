@@ -1,4 +1,5 @@
 import { addChange, addExpectation, addTime, createId, createPlan, increment, nextPosition, unresolvedStates } from "./common.mjs";
+import { appendCoverageSelection, createCoverage, mergeCoverage } from "./coverage.mjs";
 import { getNextSelection } from "./recurrence.mjs";
 
 export async function evaluateSchedule(store, schedule, instance, owner, runtime, now) {
@@ -13,6 +14,7 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
     cutoffAt: now, lastVisited: schedule.evaluation.completedThrough, firstRepresented: null, lastRepresented: null,
     representedCount: "0", skippedCount: "0", expiredCount: "0",
   };
+  const coverage = nextSchedule._coverageInProgress ?? createCoverage(schedule.definition.time);
   const latest = schedule.definition.time.kind === "at" || schedule.definition.policies.catchUp === "latest";
   const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: instance.settings.maxUnresolvedDeliveriesPerSchedule + 1 });
   const instanceUnresolved = await store.countRecords("deliveries", { states: unresolvedStates });
@@ -31,6 +33,7 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
       range[expired ? "expiredCount" : "skippedCount"] = increment(range[expired ? "expiredCount" : "skippedCount"]);
       addDisposition(plan, schedule, selected, selected, "1", disposition);
     } else if (latest) {
+      appendCoverageSelection(coverage, selected);
       range.firstRepresented ??= selected;
       range.lastRepresented = selected;
       range.representedCount = increment(range.representedCount);
@@ -54,7 +57,7 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
   let completed = !selected || selected.scheduledAt > range.cutoffAt;
 
   if (latest && completed && range.firstRepresented) {
-    const materialized = materialize(plan, schedule, deliveries, range.firstRepresented, range.lastRepresented, range.representedCount, instance, instanceUnresolved + additional);
+    const materialized = materialize(plan, schedule, deliveries, range.firstRepresented, range.lastRepresented, range.representedCount, instance, instanceUnresolved + additional, coverage);
 
     additional += materialized.additional;
 
@@ -69,8 +72,10 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
     nextSchedule.evaluation.completedThrough = range.lastVisited;
     nextSchedule.evaluation.rangeInProgress = null;
     nextSchedule.evaluation.cutoffAt = range.cutoffAt;
+    delete nextSchedule._coverageInProgress;
   } else {
     nextSchedule.evaluation.rangeInProgress = range;
+    nextSchedule._coverageInProgress = coverage;
   }
 
   nextSchedule.evaluation.nextNominalAt = completed ? selected?.scheduledAt ?? null : range.firstRepresented?.scheduledAt ?? selected?.scheduledAt ?? range.cutoffAt;
@@ -96,18 +101,18 @@ function getNext(schedule, instance, completedThrough, runtime) {
   });
 }
 
-function materialize(plan, schedule, deliveries, first, last, count, instance, instanceUnresolved) {
+function materialize(plan, schedule, deliveries, first, last, count, instance, instanceUnresolved, coverage = createCoverage(schedule.definition.time, first)) {
   const policies = schedule.definition.policies;
   const expiresAt = policies.maximumLatenessMs === null ? null : addTime(last.scheduledAt, policies.maximumLatenessMs);
 
   if (expiresAt && expiresAt <= plan.now) {
-    addDisposition(plan, schedule, first, last, count, "expired");
+    addDisposition(plan, schedule, first, last, count, "expired", coverage);
 
     return { additional: 0 };
   }
 
   if (policies.overlap === "skip" && deliveries.length) {
-    addDisposition(plan, schedule, first, last, count, "skipped");
+    addDisposition(plan, schedule, first, last, count, "skipped", coverage);
 
     return { additional: 0 };
   }
@@ -122,7 +127,7 @@ function materialize(plan, schedule, deliveries, first, last, count, instance, i
       ...buffer, scheduledAt: last.scheduledAt, lastScheduledAt: last.scheduledAt, representedCount, expiresAt,
       deliveryRevision: increment(buffer.deliveryRevision),
       occurrenceCoverage: { ...buffer.occurrenceCoverage, lastOccurrenceId: last.occurrenceId, representedCount, coalescedCount: (BigInt(representedCount) - 1n).toString() },
-      _lastSelection: last,
+      _lastSelection: last, _coverage: mergeCoverage(buffer._coverage, coverage),
     };
 
     addChange(plan, "deliveries", bufferedDelivery);
@@ -142,7 +147,7 @@ function materialize(plan, schedule, deliveries, first, last, count, instance, i
     retryDeadlineAt: null, acceptanceBoundary: schedule.action.acceptanceBoundary, acceptedAt: null, uncertainEffect: false,
     blockReason: null, lastAttemptId: null, action: schedule.action, destination: schedule.definition.destination,
     payload: schedule.definition.payload, policies, occurrenceCoverage: { firstOccurrenceId: first.occurrenceId, lastOccurrenceId: last.occurrenceId, representedCount: count, coalescedCount: (BigInt(count) - 1n).toString() },
-    acceptanceReceipt: null, retryCampaign: null, terminalAt: null, _firstSelection: first, _lastSelection: last,
+    acceptanceReceipt: null, retryCampaign: null, terminalAt: null, _firstSelection: first, _lastSelection: last, _coverage: coverage,
   };
 
   addChange(plan, "deliveries", delivery);
@@ -151,10 +156,11 @@ function materialize(plan, schedule, deliveries, first, last, count, instance, i
   return { additional: 1 };
 }
 
-function addDisposition(plan, schedule, first, last, count, disposition) {
+function addDisposition(plan, schedule, first, last, count, disposition, coverage = createCoverage(schedule.definition.time, first)) {
   const previous = plan.changes.dispositions?.at(-1);
 
   if (previous?.disposition === disposition) {
+    previous._coverage = mergeCoverage(previous._coverage, coverage);
     previous.lastSelection = last;
     previous.representedCount = (BigInt(previous.representedCount) + BigInt(count)).toString();
     return;
@@ -163,6 +169,6 @@ function addDisposition(plan, schedule, first, last, count, disposition) {
   addChange(plan, "dispositions", {
     dispositionId: createId(), position: nextPosition(plan, "dispositions"), scheduleId: schedule.scheduleId,
     definitionGeneration: schedule.definitionGeneration, firstSelection: first, lastSelection: last,
-    representedCount: count, disposition, recordedAt: plan.now,
+    representedCount: count, disposition, recordedAt: plan.now, _coverage: coverage,
   });
 }

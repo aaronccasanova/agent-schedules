@@ -301,7 +301,7 @@ function isWithinBounds(scheduledAt, selectionBounds, isRecurring) {
   return true;
 }
 
-function buildSelection(scheduledAt, source, context) {
+export function buildSelection(scheduledAt, source, context) {
   const occurrenceId = `o-${crypto.createHash("sha256")
     .update(JSON.stringify([context.instanceId, context.scheduleId, context.definitionGeneration, source]))
     .digest("hex")}`;

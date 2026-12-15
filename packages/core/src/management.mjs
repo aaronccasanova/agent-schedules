@@ -202,8 +202,13 @@ export function buildSchedule(schedule, instance, runtime) {
 
   if (selection && schedule.definition.policies.maximumLatenessMs !== null) addTime(selection.scheduledAt, schedule.definition.policies.maximumLatenessMs);
 
+  const nextSchedule = { ...schedule };
+
+  delete nextSchedule._coverageInProgress;
+  delete nextSchedule._evaluationFailure;
+
   return {
-    ...schedule, exhausted: !selection,
+    ...nextSchedule, exhausted: !selection,
     evaluation: { cutoffAt: schedule.effectiveAt, completedThrough: null, rangeInProgress: null, nextNominalAt: selection?.scheduledAt ?? null, backlogSince: null, blockReason: null },
     nextNominalAt: selection?.scheduledAt ?? null, pendingDeliveryCount: 0,
   };
@@ -321,7 +326,7 @@ async function preparePrune(input, store, instance, plan) {
         const canRemoveDelivery = attempts.length < remaining;
 
         addExpectation(plan, collection, record.deliveryId, record);
-        addChange(plan, "retired", { resourceId: `deliveries:${record.deliveryId}`, position: record.position, retiredAt: plan.now, _scheduleId: record.scheduleId });
+        addChange(plan, "retired", { resourceId: `deliveries:${record.deliveryId}`, deliveryId: record.deliveryId, definitionGeneration: record.definitionGeneration, position: record.position, retiredAt: plan.now, _scheduleId: record.scheduleId, _coverage: record._coverage, _retired: true });
 
         // Detail becomes unavailable atomically before removing its evidence in chunks.
         // The terminal stub is never eligible for retry and retains aggregate uncertainty.

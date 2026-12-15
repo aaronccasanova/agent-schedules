@@ -677,3 +677,33 @@ function buildDelivery() {
 function buildAttempt(owner) {
   return {attemptId: "attempt-1", position: "1", deliveryId: "delivery-1", scheduleId: "schedule-1", ownerEpoch: owner.ownerEpoch, admittedAt: now, deadlineAt: "2026-12-15T12:00:05.000Z", settledAt: null};
 }
+
+test.test("historical occurrence lookups use schedule and coverage time bounds without sorting history", async (context) => {
+  const fixture = await createFixture();
+  const queries = [];
+  const originalPrepare = sqlite.DatabaseSync.prototype.prepare;
+
+  context.mock.method(sqlite.DatabaseSync.prototype, "prepare", function (query) {
+    if (query.startsWith("SELECT body,token FROM records INDEXED BY coverage_bounds")) queries.push(query);
+
+    return originalPrepare.call(this, query);
+  });
+
+  await fixture.store.getCoverageDeliveries("schedule", now);
+  await fixture.store.getDispositions("schedule", now);
+
+  const database = new sqlite.DatabaseSync(fixture.databaseFilePath, { readOnly: true });
+
+  try {
+    assert.equal(queries.length, 2);
+
+    for (const query of queries) {
+      const queryPlan = database.prepare(`EXPLAIN QUERY PLAN ${query}`).all("schedule", now, now);
+
+      assert.ok(queryPlan.some((step) => /SEARCH records USING INDEX coverage_bounds \(collection=\? AND schedule_id=\? AND <expr>>\?\)/.test(step.detail)), JSON.stringify(queryPlan));
+      assert.equal(queryPlan.some((step) => /SCAN records|TEMP B-TREE/.test(step.detail)), false);
+    }
+  } finally {
+    database.close();
+  }
+});

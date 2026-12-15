@@ -24,7 +24,7 @@ export function packageSnapshot(outputDirPath = path.join(rootDirPath, "artifact
   fs.copyFileSync(path.join(rootDirPath, "README.md"), path.join(snapshotDirPath, "README.md"));
   fs.mkdirSync(path.join(snapshotDirPath, "bin"));
   fs.symlinkSync("../packages/cli/dist/index.mjs", path.join(snapshotDirPath, "bin/agent-schedules"));
-  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), `${JSON.stringify({ format: "agent-schedules/snapshot", ...metadata, storageFormats: ["agent-schedules/sqlite-1"] }, null, 2)}\n`);
+  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), `${JSON.stringify({ format: "agent-schedules/snapshot", ...metadata, storageFormats: ["agent-schedules/sqlite-2"] }, null, 2)}\n`);
 
   return snapshotDirPath;
 }

@@ -128,7 +128,7 @@ async function executeRead(operation, input, store, instance, runtime) {
   if (operation === "getEngineStatus") return observeEngine(store, now);
   if (operation.startsWith("list")) return readPage(store, operation, input, instance, now);
   if (operation === "getSchedule") return observeSchedule(store, await requireRecord(store, "schedules", input.scheduleId));
-  if (operation === "inspectSchedule") return inspectScheduleState(store, input, await requireRecord(store, "schedules", input.scheduleId), now);
+  if (operation === "inspectSchedule") return inspectScheduleState(store, input, await requireRecord(store, "schedules", input.scheduleId), now, runtime);
   if (operation === "getDelivery") return observeDelivery(await requireRecord(store, "deliveries", input.deliveryId));
   if (operation === "getAttempt") return stripInternal(await requireRecord(store, "attempts", input.attemptId));
   if (operation === "getAction") return observeAction(await resolveAction(input, store));

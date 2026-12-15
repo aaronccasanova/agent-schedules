@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
 
-export const storageFormat = "agent-schedules/sqlite-1";
+export const storageFormat = "agent-schedules/sqlite-2";
 
 const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
@@ -89,6 +89,8 @@ export async function createSqliteStore(options) {
       CREATE INDEX deliveries_schedule ON records(collection,schedule_id,state,length(position),position);
       CREATE INDEX attempts_delivery ON records(collection,delivery_id,active);
       CREATE INDEX attempts_active ON records(collection,active,due_at);
+      CREATE INDEX coverage_bounds ON records(collection,schedule_id,
+        json_extract(body,'$._coverage.maximumAt'),json_extract(body,'$._coverage.minimumAt'));
       CREATE INDEX deliveries_retention ON records(due_at,id)
         WHERE collection='deliveries' AND state IN ('accepted','expired','failed','canceled');
       CREATE INDEX receipts_retention ON records(due_at,id)
@@ -172,9 +174,9 @@ function createStore(database, options) {
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(scheduleId, limit).map(parseRecord);
     },
     async getCoverageDeliveries(scheduleId, nominalAt) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND schedule_id=?
-        AND json_extract(body,'$.firstScheduledAt')<=? AND json_extract(body,'$.lastScheduledAt')>=?
-        ORDER BY length(position),position LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+      return database.prepare(`SELECT body,token FROM records INDEXED BY coverage_bounds WHERE collection IN ('deliveries','retired') AND schedule_id=?
+        AND json_extract(body,'$._coverage.maximumAt')>=? AND json_extract(body,'$._coverage.minimumAt')<=?
+        LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
     },
     async getRetentionCandidates(collection, { before, now, limit }) {
       const predicates = {
@@ -197,9 +199,9 @@ function createStore(database, options) {
         ORDER BY length(position) DESC,position DESC LIMIT 1`).get(scheduleId));
     },
     async getDispositions(scheduleId, nominalAt) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='dispositions' AND schedule_id=?
-        AND json_extract(body,'$.firstSelection.scheduledAt')<=? AND json_extract(body,'$.lastSelection.scheduledAt')>=?
-        ORDER BY length(position),position LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+      return database.prepare(`SELECT body,token FROM records INDEXED BY coverage_bounds WHERE collection='dispositions' AND schedule_id=?
+        AND json_extract(body,'$._coverage.maximumAt')>=? AND json_extract(body,'$._coverage.minimumAt')<=?
+        LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
     },
     async advanceDispatchCursor(owner, now, queuePosition) {
       return transact(database, options, "dispatchCursor", () => {
