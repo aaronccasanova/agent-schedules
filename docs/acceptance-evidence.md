@@ -4,6 +4,35 @@ This draft is **not accepted as conforming**. CLI and snapshot installation test
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
 
+## Issue #6 schedule history verification
+
+Implementation commit `c76fb2abbd9e88e3c1de901dba5a339b53c09bd1` scopes delivery and attempt pagination to an exact schedule before the candidate limit. Its regression suite is [history-pagination.test.mjs](../tests/history-pagination.test.mjs). On December 16, the build and full authored suite passed **196 tests, 0 failures, 0 skips** on Node `v26.15.0`, macOS/arm64, SQLite `3.54.1`, and native Temporal. All ten added history tests pass. The commands use installed tooling and fetch no dependencies:
+
+```sh
+node scripts/build.mjs
+node --test packages/*/test/*.test.mjs tests/*.test.mjs
+node scripts/measure-history-index.mjs
+```
+
+The independent SDK reproduction on baseline `627239c` used a fresh SQLite instance, virtual clock, and an adapter accepting every invocation. It settled 1,280 background interval deliveries in forty batches of 32, then one one-time target delivery, canceled the target, and confirmed no pending target work. At limit 80, both history operations needed 17 calls for the target (16 empty pages then one item) and 17 empty calls for an absent ID. With the fix, each case needs one call. These are SDK call counts, not latency measurements or evidence of agent activation.
+
+Regressions vary unrelated history through 0, 80, and 1,280 completed deliveries/attempts. They cover later unrelated records, full and partial scoped pages, extra filter budgets, changed page limits, restart, later matching inserts, live history removal, byte-limited continuation, numeric positions beyond safe integer range, selector/cursor validation, cross-history rejection, and unchanged unscoped behavior. The captured upper position belongs to the exact schedule, so later unrelated history cannot create a redundant empty final page.
+
+SQLite plans for both history collections use `SEARCH records USING INDEX records_schedule_position (collection=? AND schedule_id=?)`. The scoped upper lookup uses the same covering index. Neither needs a temporary ordering B-tree. This proves indexed schedule scoping and order, not constant work at arbitrarily deep positions within one schedule. The index covers non-null schedule associations and leaves actions and mutation receipts out. Existing indexes serving state/retention queries remain.
+
+The [repeatable local index microbenchmark](../scripts/measure-history-index.mjs) ran seven alternating pairs of fresh databases with and without only this index. Each pair stored 1,280 deliveries, 1,280 attempts, 20 schedules, 20 actions, and 200 receipts. History insertion and settlement used the production driver's upsert shape in transactions of 32 delivery/attempt pairs, with WAL and FULL synchronous commits. Synthetic bodies isolate index cost rather than full scheduler throughput. All database sizes were measured after a WAL checkpoint.
+
+| Measurement | Without index | With index |
+| --- | --- | --- |
+| Database size | 1,445,888 bytes | 1,548,288 bytes |
+| New index storage | 0 bytes | 102,400 bytes |
+| History insert time, median (range) | 34.10 ms (33.95-35.86) | 39.87 ms (39.22-44.71) |
+| Settlement upsert time, median (range) | 30.75 ms (30.07-32.29) | 31.45 ms (31.10-35.25) |
+
+The index adds about 100 KiB and 5.77 ms of median insertion cost for this bounded fixture. These local measurements are not production performance guarantees. Body sizes, history distribution, filesystem, and concurrent activity affect results.
+
+The required index changes the stored format to `agent-schedules/sqlite-4`. Earlier formats, including `sqlite-3`, are rejected without modifying their data. There is no automatic migration, conversion, or reset. Adopting this commit for an existing instance requires a separate deliberate data transition. No live instance or integration was changed, and the broader acceptance limitations above remain.
+
 ## PR #5 cleanup follow-up verification
 
 The integration review identified a second failure boundary: closing an owned store could replace the bounded engine step's structured startup error. The follow-up build and full authored suite pass **186 tests, 0 failures, 0 skips** on Node `v26.15.0`, macOS/arm64, SQLite `3.54.1`, with native Temporal. The [fourteen cleanup regression cases](../tests/operation-cleanup.test.mjs) cover bounded and foreground primary-error preservation, successful engine/management/read operations followed by cleanup failure, caller-owned handles, guaranteed cleanup when error-envelope construction fails, finalized stop results, retained and bounded uncertain-attempt evidence, conservative raw-error handling, and a separate CLI process with both counter-read and close faults. Six of the original seven cleanup cases failed before this correction. The caller-owned-store control already passed.

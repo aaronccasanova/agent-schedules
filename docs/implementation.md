@@ -14,11 +14,11 @@ Manual retry rejects a delivery whose prior attempt remains active, even when du
 
 A risky finite-deduplication replay persists a private invocation-start deadline on its attempt. Storage rechecks it immediately before invocation. The command adapter also checks it after credential loading and before spawning. Explicit unsafe replay, repeat-safe actions, unbounded deduplication, and known-no-effect retries have no such guard. The deadline limits when an invocation may begin. It does not invalidate a timely invocation's later acceptance.
 
-These persisted safety facts use storage format `agent-schedules/sqlite-3`. Earlier draft formats are rejected. There is no migration or compatibility path.
+Storage format `agent-schedules/sqlite-4` includes these persisted safety facts and the required schedule-position history index. Earlier formats, including `sqlite-3`, are rejected without changing their data. There is no migration or compatibility path.
 
 ## Bounds and cleanup
 
-Input and output envelopes are limited to 1 MiB. List calls scan a bounded candidate page before filtering and bind continuation to operation, history identity, selection, and an upper creation position. Numeric decimal positions remain strings and use numeric ordering.
+Input and output envelopes are limited to 1 MiB. Exact-schedule delivery and attempt lists capture the last retained position for that schedule and scan its indexed records before counting toward the page limit. The partial `records_schedule_position` index covers records with a non-null schedule association and orders by collection, schedule ID, decimal position length, and position. Actions and mutation receipts do not enter this index. Other filters apply after the scoped candidate budget, so they may still produce empty continuation pages. Unscoped lists preserve their collection-wide candidate budget. Continuation binds operation, history identity, selection, and the captured upper creation position. Numeric decimal positions remain strings and use numeric ordering.
 
 Retention queries use dedicated partial time indexes. Large terminal delivery histories retire in bounded chunks. Detail becomes unavailable before its evidence is removed, preventing manual retry against an incomplete history. Compact request and canceled-schedule identity tombstones persist. Cleanup reports possible additional work when removing a delivery can make its canceled schedule eligible.
 
@@ -30,7 +30,7 @@ A bounded dispatch step retains its one-wrap traversal but extends its wrap boun
 
 ## Remaining contract alignment
 
-The checked-in specification remains unchanged. Two observation details need explicit alignment before this draft can claim complete conformance:
+Two observation details still need explicit alignment before this draft can claim complete conformance:
 
 - The prose requires exposing the finite replay-safety deadline in inspection, but the complete Delivery field list omits it. The command envelope already carries it. Adding a Delivery field is proposed.
 - `queriedOccurrence.reason` needs an explicit skipped/expired disposition vocabulary. The current closed reason list has `expired` but no `skipped`.
