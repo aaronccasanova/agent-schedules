@@ -1,4 +1,4 @@
-import { addChange, addExpectation, addTime, buildResult, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
+import { addChange, addExpectation, addTime, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { observeEngine } from "./observations.mjs";
@@ -39,9 +39,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   let refreshComplete = false;
   let stopDeadline = Infinity;
 
-  const completion = runLoop().finally(onClose).catch((error) => {
-    throw createEngineFailure(error, owner);
-  });
+  const completion = completeEngine();
 
   return {
     started,
@@ -55,6 +53,26 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       return completion;
     },
   };
+
+  async function completeEngine() {
+    let result;
+
+    try {
+      result = await runLoop();
+    } catch (error) {
+      try { await onClose?.(); } catch {}
+
+      throw createEngineFailure(error, owner);
+    }
+
+    try {
+      await onClose?.();
+    } catch {
+      if (result.ok) return buildStoreCleanupFailure(result);
+    }
+
+    return result;
+  }
 
   async function runLoop() {
     let failure = null;

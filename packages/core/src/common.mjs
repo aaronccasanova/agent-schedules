@@ -1,5 +1,7 @@
 import * as crypto from "node:crypto";
 
+import { limits, resourceSchemas } from "./schema.mjs";
+
 export const unresolvedStates = ["waiting", "inFlight", "retrying", "blocked", "held"];
 export const deliveryStates = [...unresolvedStates, "accepted", "expired", "failed", "canceled"];
 export const resultLimit = 1048576;
@@ -9,12 +11,49 @@ export function createError(code, message, details = {}, retryable = false, outc
 }
 
 export function buildResult(operation, input, instanceId, now, data = null, error = null, recordedAt = null) {
+  const hasKnownErrorCode = resourceSchemas.Error.properties.code.enum.includes(error?.code);
+
   return {
     format: "agent-schedules/result", operation, instanceId, requestId: operation === "getMutationStatus" ? null : (/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input?.requestId ?? "") ? input.requestId : null),
     ok: !error, data: error ? null : data,
-    error: error ? { code: error.code ?? "INTERNAL_ERROR", message: error.code ? String(error.message).slice(0, 1024) : "Operation failed.", retryable: error.retryable ?? false, outcome: error.outcome ?? "noEffect", details: error.details ?? {} } : null,
+    error: error ? {
+      code: hasKnownErrorCode ? error.code : "INTERNAL_ERROR",
+      message: hasKnownErrorCode ? String(error.message).slice(0, 1024) : "Operation failed.",
+      retryable: hasKnownErrorCode ? error.retryable ?? false : false,
+      outcome: hasKnownErrorCode && ["noEffect", "unknown"].includes(error.outcome) ? error.outcome : "unknown",
+      details: hasKnownErrorCode ? error.details ?? {} : {},
+    } : null,
     replayed: false, recordedAt, observedAt: now,
   };
+}
+
+export function buildStoreCleanupFailure(result) {
+  const isEngineOperation = result.operation === "stepEngine" || result.operation === "runEngine";
+  const details = { phase: "cleanup", cleanupOperation: "closeStore" };
+
+  if (isEngineOperation) {
+    details.statusOperation = "getEngineStatus";
+    details.engine = result.data.engine;
+    details.uncertainAttemptIds = result.data.uncertainAttemptIds;
+
+    if (Buffer.byteLength(JSON.stringify(details)) > limits.errorDetailsBytes) {
+      delete details.uncertainAttemptIds;
+      details.uncertainAttemptIdsTruncated = true;
+      details.uncertainAttemptCount = result.data.uncertainAttemptIds.length;
+      details.attemptsQuery = { operation: "listAttempts", input: {} };
+    }
+  }
+
+  if (result.requestId !== null) {
+    details.statusQuery = { operation: "getMutationStatus", input: { requestId: result.requestId } };
+  }
+
+  const error = createError(
+    "INTERNAL_ERROR", "The operation completed, but closing its owned store failed.", details,
+    false, isEngineOperation || result.requestId !== null ? "unknown" : "noEffect",
+  );
+
+  return buildResult(result.operation, { requestId: result.requestId }, result.instanceId, result.observedAt, null, error);
 }
 
 export function stripInternal(value) {

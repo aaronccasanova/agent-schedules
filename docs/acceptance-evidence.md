@@ -4,6 +4,12 @@ This draft is **not accepted as conforming**. CLI and snapshot installation test
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
 
+## PR #5 cleanup follow-up verification
+
+The integration review identified a second failure boundary: closing an owned store could replace the bounded engine step's structured startup error. The follow-up build and full authored suite pass **186 tests, 0 failures, 0 skips** on Node `v26.15.0`, macOS/arm64, SQLite `3.54.1`, with native Temporal. The [fourteen cleanup regression cases](../tests/operation-cleanup.test.mjs) cover bounded and foreground primary-error preservation, successful engine/management/read operations followed by cleanup failure, caller-owned handles, guaranteed cleanup when error-envelope construction fails, finalized stop results, retained and bounded uncertain-attempt evidence, conservative raw-error handling, and a separate CLI process with both counter-read and close faults. Six of the original seven cleanup cases failed before this correction. The caller-owned-store control already passed.
+
+The known failed envelope now survives cleanup unchanged. A successful operation followed by cleanup failure returns a bounded error with engine status or mutation-receipt recovery details. Unknown runtime failures no longer default to `noEffect`, while proven input rejection retains that outcome. No ownership, lease-expiry, or delivery policy changed.
+
 ## Issue #4 engine failure verification
 
 On December 16, 2026, the build and full authored suite passed **172 tests, 0 failures, 0 skips** with this change. Environment: Node `v26.15.0`, macOS/arm64, native Temporal, SQLite `3.54.1`, time-zone data `2026e`, and storage format `agent-schedules/sqlite-3`. No dependencies were downloaded. This run supersedes the older entries below that describe authored Node 26 recurrence and engine tests as unrun. The remaining conformance scenarios and integration limitations still apply.
@@ -119,4 +125,4 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 
 Two interface questions remain explicit: Delivery inspection is required to expose the replay-safety deadline although its complete declared field list omits it, and the nested occurrence reason needs a skipped disposition code absent from the current closed enum. The specification has not been silently amended. See [implementation boundaries](implementation.md).
 
-The December 16 Node 26 run passes all 172 authored tests, including recurrence, emitted schemas, engine behavior, CLI, and snapshot installation. Complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios before claiming full conformance. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.
+The December 16 Node 26 cleanup follow-up passes all 186 authored tests, including recurrence, emitted schemas, engine behavior, CLI, and snapshot installation. Complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios before claiming full conformance. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.

@@ -39,6 +39,10 @@ Every bounded operation returns exactly these top-level fields:
 
 Error messages are bounded diagnostics, not instructions. They must not contain payload content, credential values, or uncontrolled action output. `retryable` recommends retrying the same request identity. It never authorizes changing its intent.
 
+When the bounded dispatcher or foreground engine closes its owned store, cleanup cannot replace an already constructed failed result or an engine completion failure. If the operation succeeded but closing its owned store fails, return a bounded `INTERNAL_ERROR` with `details.phase: "cleanup"` and `cleanupOperation: "closeStore"`. Engine and management operations report `unknown`, while a completed read-only operation reports `noEffect`. Engine cleanup failures include `statusOperation: "getEngineStatus"`, the final safe `engine` observation, and `uncertainAttemptIds`. If the IDs would exceed the error-details limit, omit that list, set `uncertainAttemptIdsTruncated: true` and `uncertainAttemptCount`, and include `attemptsQuery: {operation: "listAttempts", input: {}}`. Inspect that query in the original instance context identified by the result's `instanceId`. Management cleanup failures include the existing `statusQuery` for their request ID, and the original committed receipt remains authoritative. Cleanup errors don't expose a complete successful result or raw storage diagnostics. Supplied store handles remain caller-owned.
+
+Unclassified errors and structured errors without an explicit outcome default to `unknown`. Error codes outside the published vocabulary are normalized to `INTERNAL_ERROR` with a generic diagnostic. Proven pre-dispatch input, input-file, and validation failures explicitly report `noEffect`.
+
 Every successful bounded result must fit the response limit. A mutation validates its complete candidate result before committing resource changes. If it cannot fit, record a bounded `LIMIT_EXCEEDED` rejection instead of committing a result the caller cannot retrieve. This applies to atomic definition batches as well as single-resource operations.
 
 ### SDK entry points
