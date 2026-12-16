@@ -4,6 +4,25 @@ This draft is **not accepted as conforming**. CLI and snapshot installation test
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
 
+## PR #5 cleanup follow-up verification
+
+The integration review identified a second failure boundary: closing an owned store could replace the bounded engine step's structured startup error. The follow-up build and full authored suite pass **186 tests, 0 failures, 0 skips** on Node `v26.15.0`, macOS/arm64, SQLite `3.54.1`, with native Temporal. The [fourteen cleanup regression cases](../tests/operation-cleanup.test.mjs) cover bounded and foreground primary-error preservation, successful engine/management/read operations followed by cleanup failure, caller-owned handles, guaranteed cleanup when error-envelope construction fails, finalized stop results, retained and bounded uncertain-attempt evidence, conservative raw-error handling, and a separate CLI process with both counter-read and close faults. Six of the original seven cleanup cases failed before this correction. The caller-owned-store control already passed.
+
+The known failed envelope now survives cleanup unchanged. A successful operation followed by cleanup failure returns a bounded error with engine status or mutation-receipt recovery details. Unknown runtime failures no longer default to `noEffect`, while proven input rejection retains that outcome. No ownership, lease-expiry, or delivery policy changed.
+
+## Issue #4 engine failure verification
+
+On December 16, 2026, the build and full authored suite passed **172 tests, 0 failures, 0 skips** with this change. Environment: Node `v26.15.0`, macOS/arm64, native Temporal, SQLite `3.54.1`, time-zone data `2026e`, and storage format `agent-schedules/sqlite-3`. No dependencies were downloaded. This run supersedes the older entries below that describe authored Node 26 recurrence and engine tests as unrun. The remaining conformance scenarios and integration limitations still apply.
+
+```sh
+node scripts/build.mjs
+node --test packages/*/test/*.test.mjs tests/*.test.mjs
+```
+
+The ten [engine startup regression cases](../tests/engine-startup.test.mjs) cover proven precommit refusal, ambiguous acquisition response, post-acquisition counter/status read failures, safe classification of raw runtime errors, preservation of startup evidence when closing the owned store fails, bounded-step startup, first-loop failure before delivery, final-status failure, and the issue's CLI preload reproduction. The original eight cases failed before the correction and pass afterward.
+
+These tests establish invocation-level error reporting against real isolated SQLite storage and a separate CLI process. A confirmed acquisition reports `unknown` with its expected owner and epoch. A known refusal remains `noEffect`. Startup still leaves an acquired lease to expire, so an immediate retry can return `ENGINE_BUSY`. This reporting fix doesn't establish normal-load failure frequency or reliable agent activation.
+
 ## Issue #2 snapshot verification
 
 Clean source commit `323019457342400b8581034db89845b3fa455fbf` passed **6 tests, 0 failures, 0 skips** on December 15, 2026. Environment: Node `v26.15.0`, macOS/arm64, native Temporal, SQLite `3.54.1`, time-zone data `2026e`, storage format `agent-schedules/sqlite-3`. This evidence update changes no tested source.
@@ -54,11 +73,11 @@ The 17 skips comprise 14 native conformance cases, full emitted-schema integrati
 - [Storage tests](../packages/storage-sqlite/test/storage.test.mjs) use real SQLite files and real child process exits at transaction fault hooks. They verify complete before/after states on reopen. They do not establish power-loss durability or engine crash recovery after an independent external effect.
 - [Command tests](../packages/adapter-command/test/command.test.mjs) launch actual local commands. One detached descendant records an effect after its wrapper is killed. These are command behavior tests, not agent activation tests.
 - [Lifecycle tests](../packages/core/test/lifecycle.test.mjs) exercise pure transitions. [Coverage tests](../packages/core/test/coverage.test.mjs) use synthetic original mappings without consulting Temporal. Neither category proves complete transactional engine behavior.
-- [Calendar refresh tests](../tests/calendar-refresh.test.mjs) use real SQLite reopen, canonical seeded definitions, injected mappings, and a synthetic adapter. They pass provisionally under experimental Node 24 Temporal and remain unrun on Node 26.
+- [Calendar refresh tests](../tests/calendar-refresh.test.mjs) use real SQLite reopen, canonical seeded definitions, injected mappings, and a synthetic adapter. They pass in the December 16 Node 26 run. The earlier experimental Node 24 result is historical evidence.
 - [Regression tests](../tests/regressions.test.mjs) combine real SQLite with synthetic stored records, in-process adapters, and injected clocks/failures. They isolate review findings without substituting for recurrence conformance.
-- [Native conformance tests](../tests/conformance.test.mjs) use real isolated SQLite and an in-process adapter with a separate envelope log. Their restart helper creates a new scheduler object, not a new operating-system process. All are currently skipped.
-- [Schema integration](../packages/core/test/schema-integration.test.mjs) executes real non-Temporal instance/action/receipt operations. Its native case would also invoke a real local command, but not a real agent harness.
-- [CLI tests](../packages/cli/test/cli.test.mjs) pass on Node 26.15.0, including parsing/envelopes and snapshot build, installation, relocation, and manifest agreement. [Recurrence tests](../packages/core/test/recurrence.test.mjs) require native Temporal and remain unrun.
+- [Native conformance tests](../tests/conformance.test.mjs) use real isolated SQLite and an in-process adapter with a separate envelope log. Their restart helper creates a new scheduler object, not a new operating-system process. The authored cases pass in the December 16 Node 26 run.
+- [Schema integration](../packages/core/test/schema-integration.test.mjs) executes real non-Temporal instance/action/receipt operations. Its native case also invokes a real local command and passes in the December 16 Node 26 run. It does not invoke a real agent harness.
+- [CLI tests](../packages/cli/test/cli.test.mjs) pass on Node 26.15.0, including parsing/envelopes and snapshot build, installation, relocation, and manifest agreement. [Recurrence tests](../packages/core/test/recurrence.test.mjs) require native Temporal and pass in the December 16 Node 26 run.
 
 ## Scenario map
 
@@ -106,4 +125,4 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 
 Two interface questions remain explicit: Delivery inspection is required to expose the replay-safety deadline although its complete declared field list omits it, and the nested occurrence reason needs a skipped disposition code absent from the current closed enum. The specification has not been silently amended. See [implementation boundaries](implementation.md).
 
-Next, run the authored native recurrence, emitted-schema, and engine suites on the selected runtime. The focused CLI suite has verified build, snapshot installation, and relocation. Fix failures before treating component evidence as product acceptance. Then complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.
+The December 16 Node 26 cleanup follow-up passes all 186 authored tests, including recurrence, emitted schemas, engine behavior, CLI, and snapshot installation. Complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios before claiming full conformance. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.

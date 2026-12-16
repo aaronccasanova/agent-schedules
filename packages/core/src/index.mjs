@@ -9,7 +9,7 @@ import * as url from "node:url";
 import { executeCommand } from "../../adapter-command/src/index.mjs";
 import { createSqliteStore, openSqliteStore, storageFormat } from "../../storage-sqlite/src/index.mjs";
 
-import { addTime, assertDeadline, assertFits, buildResult, createError, createId, createPlan, getNow, stripInternal } from "./common.mjs";
+import { addTime, assertDeadline, assertFits, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, stripInternal } from "./common.mjs";
 import { startEngineSession } from "./engine.mjs";
 import { buildActionBinding, executeMutation, mutationOperations, prepareDefinitions, replayReceipt, requireRecord, resolveAction } from "./management.mjs";
 import { inspectSchedule as inspectScheduleState, observeAction, observeDelivery, observeEngine, observeSchedule, readPage } from "./observations.mjs";
@@ -45,7 +45,24 @@ export function createScheduler(options = {}) {
       let normalizedInput = input;
       const startedAt = runtime.clock.monotonicNow();
 
+      let result;
+
       try {
+        try {
+          result = await executeOperation();
+        } catch (error) {
+          result = buildResult(operation, normalizedInput, instanceId, getNow(runtime.clock), null, error);
+        }
+      } finally {
+        if (ownsStore) {
+          try { await store.close(); }
+          catch { if (result?.ok) result = buildStoreCleanupFailure(result); }
+        }
+      }
+
+      return result;
+
+      async function executeOperation() {
         normalizedInput = validateInput(operation, input);
 
         const budgetMs = context.deadlineMs ?? (operation === "stepEngine" ? 60000 : 30000);
@@ -99,10 +116,6 @@ export function createScheduler(options = {}) {
         assertFits(result);
 
         return result;
-      } catch (error) {
-        return buildResult(operation, normalizedInput, instanceId, getNow(runtime.clock), null, error);
-      } finally {
-        if (ownsStore) await store.close();
       }
     },
     async startEngine(context, input = {}) {
@@ -113,7 +126,10 @@ export function createScheduler(options = {}) {
       try {
         return await startEngineSession(opened.store, runtime, { onClose: opened.ownsStore ? () => opened.store.close() : null });
       } catch (error) {
-        if (opened.ownsStore) await opened.store.close();
+        if (opened.ownsStore) {
+          // Cleanup cannot replace the startup invocation's acquisition evidence.
+          try { await opened.store.close(); } catch {}
+        }
 
         throw error;
       }

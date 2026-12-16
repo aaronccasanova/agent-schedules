@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 
+import { buildResult } from "../../core/src/common.mjs";
 import { execute, parseJson, startEngine } from "../../core/src/index.mjs";
 
 const commands = {
@@ -66,11 +67,7 @@ export async function main(arguments_ = process.argv.slice(2)) {
       process.off("SIGTERM", stopForTermination);
     }
   } catch (error) {
-    const result = {
-      format: "agent-schedules/result", operation, instanceId: null, requestId: null, ok: false, data: null,
-      error: { code: error.code ?? "INTERNAL_ERROR", message: error.code ? error.message : "Command failed.", retryable: error.retryable ?? false, outcome: error.outcome ?? "noEffect", details: error.details ?? {} },
-      replayed: false, recordedAt: null, observedAt: new Date().toISOString(),
-    };
+    const result = buildResult(operation, {}, null, new Date().toISOString(), null, error);
 
     writeResult(result);
 
@@ -116,11 +113,14 @@ function readInput(input) {
   if (input !== "-" && !input.startsWith("@")) return input;
   if (input !== "-" && !path.isAbsolute(input.slice(1))) throw createInputError("An input-file reference must use an absolute path.");
 
-  const fileHandle = input === "-" ? 0 : fs.openSync(input.slice(1), "r");
-  const content = Buffer.alloc(1048577);
-  let bytesRead = 0;
+  let fileHandle = null;
 
   try {
+    fileHandle = input === "-" ? 0 : fs.openSync(input.slice(1), "r");
+
+    const content = Buffer.alloc(1048577);
+    let bytesRead = 0;
+
     while (bytesRead < content.length) {
       const count = fs.readSync(fileHandle, content, bytesRead, content.length - bytesRead, null);
 
@@ -129,12 +129,19 @@ function readInput(input) {
       bytesRead += count;
     }
 
-    if (bytesRead > 1048576) throw Object.assign(new Error("Input exceeds the 1 MiB byte limit."), { code: "LIMIT_EXCEEDED" });
+    if (bytesRead > 1048576) throw Object.assign(new Error("Input exceeds the 1 MiB byte limit."), { code: "LIMIT_EXCEEDED", outcome: "noEffect" });
 
     try { return new TextDecoder("utf-8", { fatal: true }).decode(content.subarray(0, bytesRead)); }
     catch { throw createInputError("Input must contain valid UTF-8."); }
+  } catch (error) {
+    if (["INVALID_INPUT", "LIMIT_EXCEEDED"].includes(error.code)) throw error;
+
+    throw createInputError("The selected input could not be read.");
   } finally {
-    if (fileHandle !== 0) fs.closeSync(fileHandle);
+    if (fileHandle !== null && fileHandle !== 0) {
+      try { fs.closeSync(fileHandle); }
+      catch { throw createInputError("The input file could not be closed."); }
+    }
   }
 }
 
@@ -149,6 +156,6 @@ function renderHelp() {
   ].join("\n");
 }
 
-function createInputError(message) { return Object.assign(new Error(message), { code: "INVALID_INPUT" }); }
+function createInputError(message) { return Object.assign(new Error(message), { code: "INVALID_INPUT", outcome: "noEffect" }); }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === url.fileURLToPath(import.meta.url)) process.exitCode = await main();
