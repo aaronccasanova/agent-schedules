@@ -113,7 +113,10 @@ export function createScheduler(options = {}) {
       try {
         return await startEngineSession(opened.store, runtime, { onClose: opened.ownsStore ? () => opened.store.close() : null });
       } catch (error) {
-        if (opened.ownsStore) await opened.store.close();
+        if (opened.ownsStore) {
+          // Cleanup cannot replace the startup invocation's acquisition evidence.
+          try { await opened.store.close(); } catch {}
+        }
 
         throw error;
       }

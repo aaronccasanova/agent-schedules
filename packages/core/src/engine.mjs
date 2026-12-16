@@ -2,30 +2,46 @@ import { addChange, addExpectation, addTime, buildResult, createError, createId,
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { observeEngine } from "./observations.mjs";
+import { resourceSchemas } from "./schema.mjs";
 
 export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
-  const owner = await store.acquireLease({ ownerId: createId(), now: getNow(runtime.clock) });
+  let owner = { ownerId: createId(), ownerEpoch: null };
+  let startupPhase = "acquisition";
+  let heartbeatAt;
+  let refreshUpperPosition;
+  let started;
+
+  try {
+    owner = await store.acquireLease({ ownerId: owner.ownerId, now: getNow(runtime.clock) });
+    startupPhase = "initialization";
+    heartbeatAt = runtime.clock.monotonicNow();
+    refreshUpperPosition = await store.getUpperPosition("schedules");
+    startupPhase = "observation";
+    started = buildResult("getEngineStatus", {}, (await store.getInstance()).instanceId, getNow(runtime.clock), await observeEngine(store, getNow(runtime.clock)));
+  } catch (error) {
+    throw createEngineFailure(error, owner, startupPhase);
+  }
+
   const active = new Map();
   const uncertainAttemptIds = new Set();
   let stopRequested = false;
   let attemptsStarted = 0;
   let attemptsSettled = 0;
   let stoppedReason = "stopped";
-  let heartbeatAt = runtime.clock.monotonicNow();
   let recoveryPosition = "0";
   let dispatchPosition = owner.lastDeliveryPosition ?? "0";
   let dispatchWrapped = dispatchPosition === "0";
   const dispatchStartingPosition = dispatchPosition;
   let dispatchWrapUpperPosition = dispatchPosition;
-  const refreshUpperPosition = await store.getUpperPosition("schedules");
   let refreshPosition = owner.lastCalendarRefreshPosition ?? "0";
   const refreshStartingPosition = refreshPosition;
   let refreshWrapped = refreshPosition === "0";
   let refreshComplete = false;
   let stopDeadline = Infinity;
 
-  const started = buildResult("getEngineStatus", {}, (await store.getInstance()).instanceId, getNow(runtime.clock), await observeEngine(store, getNow(runtime.clock)));
-  const completion = runLoop();
+  const completion = runLoop().finally(onClose).catch((error) => {
+    throw createEngineFailure(error, owner);
+  });
 
   return {
     started,
@@ -153,8 +169,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         await runtime.wait(progressed ? 0 : 25);
       }
     } catch (error) {
-      failure = error;
-      stoppedReason = error.code === "ENGINE_BUSY" ? "ownershipLost" : "error";
+      failure = createEngineFailure(error, owner);
+      stoppedReason = failure.code === "ENGINE_BUSY" ? "ownershipLost" : "error";
     } finally {
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
@@ -175,8 +191,6 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       nextEvaluationAt: engine.nextEvaluationAt, stoppedReason, engine,
     } : { engine, uncertainAttemptIds: [...uncertainAttemptIds] };
     const result = buildResult(step ? "stepEngine" : "runEngine", {}, instance.instanceId, now, data, failure);
-
-    await onClose?.();
 
     return result;
   }
@@ -236,6 +250,26 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       await settleEvidence(store, owner, admission.attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." }, runtime, getNow(runtime.clock)).catch(() => {});
     }
   }
+}
+
+function createEngineFailure(error, owner, startupPhase) {
+  const hasKnownErrorCode = resourceSchemas.Error.properties.code.enum.includes(error?.code);
+  const acquisitionOutcome = owner.ownerEpoch !== null ? "committed"
+    : hasKnownErrorCode && error.outcome === "noEffect" ? "notCommitted" : "unknown";
+  const details = {
+    ...(hasKnownErrorCode ? error.details : {}),
+    ...(startupPhase ? { startupPhase } : {}),
+    acquisitionOutcome, expectedOwnerId: owner.ownerId, expectedOwnerEpoch: owner.ownerEpoch,
+    statusOperation: "getEngineStatus",
+  };
+
+  return createError(
+    hasKnownErrorCode ? error.code : "INTERNAL_ERROR",
+    hasKnownErrorCode ? String(error.message).slice(0, 1024) : "Engine operation failed.",
+    details,
+    hasKnownErrorCode ? error.retryable ?? false : false,
+    acquisitionOutcome === "notCommitted" ? "noEffect" : "unknown",
+  );
 }
 
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
