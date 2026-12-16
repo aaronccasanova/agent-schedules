@@ -1,22 +1,38 @@
-# Local development contract
+# Local development
 
-Implementation must provide separate core and CLI packages in a pnpm workspace, with local workspace dependencies. Use a suitable current Node runtime with native Temporal and SQLite, as described in the architecture. Pin the chosen Node minimum and package-manager version in repository metadata. Do not assume the invoking machine already has them.
+Use Node 26.15.0 or later with native Temporal and built-in SQLite, and pnpm 11.4.0. The minimum and package-manager versions are pinned in `.nvmrc` and `package.json`. Check `node --version` and `typeof Temporal` before building. Runtime and package-manager installation are explicit operator actions.
 
-The intended clean-source workflow is `pnpm install`, `pnpm build`, and `pnpm test`. These commands are deliverables for implementation, not working commands in this initial documentation-only commit. Prefer built-in runtime facilities and the native test runner. Installing dependencies remains an explicit operator action, including any package-manager bootstrap.
+The workspace has no registry dependencies. Its lockfile contains only local workspace links. With the required tools already installed:
 
-Provide `pnpm package:snapshot` and `pnpm install:snapshot --destination <unused-directory>`, following these requirements:
+```sh
+pnpm install --offline --ignore-scripts
+pnpm build
+pnpm test
+```
 
-- A snapshot includes built core/CLI code, portable relative links, documentation, and a runnable `bin/agent-schedules` entrypoint.
-- No link points back to the development checkout. The runtime remains an external prerequisite.
-- A manifest records the source Git commit, dirty-tree status, build time, and runtime requirements. Dirty builds are clearly labeled. A package-manager-required version field is a placeholder, not a compatibility signal.
-- Installation requires an explicit unused destination. It must not overwrite an existing installation, edit shell profiles, install a service, or alter durable instance storage.
-- Source, build artifacts, installed snapshots, instance databases, and credentials have separate locations and lifetimes.
-- A moved or copied snapshot must run independently of the checkout. Validate this with a real isolated invocation.
+If Corepack supplies pnpm, set `COREPACK_ENABLE_NETWORK=0` to prevent a missing package-manager version from being downloaded implicitly. No build, test, or snapshot script downloads packages. Build uses Node's syntax checker and copies ESM modules into each package's `dist/`, rewriting sibling package imports to built modules. Test uses the native test runner. A missing native Temporal runtime prevents recurrence tests and build acceptance. Component tests on an older runtime are provisional evidence only.
 
-The CLI's build information identifies its source commit and format identifiers. There is no release train, changeset requirement, semantic versioning, or automatic compatibility/migration project. A commit may deliberately break everything from a previous commit. Schema/format checks exist to prevent accidental interpretation or destruction of incompatible data.
+## Source and snapshots
 
-Removing an installation does not remove its instance. An upgrade chooses a new snapshot explicitly. If its data format is incompatible, fail without modifying the source. Support an explicit migration only when it is deliberately scoped and implemented. Copying or restoring older state can resurrect obligations or lose accepted work, and is not ordinary crash recovery.
+Use source entrypoints during development or import `packages/core/dist/index.mjs` after building. `packages/cli/dist/index.mjs` is the built CLI. Keep all four packages together because their relative imports form the local distribution.
 
-Implementation should first connect the clock, SQLite, core, engine, command adapter, and a thin CLI. Then complete the required management surfaces and conformance matrix. Keep timing and lifecycle decisions in the core. CLI and harness wrappers should not implement independent scheduler semantics.
+```sh
+pnpm package:snapshot
+pnpm install:snapshot --destination /absolute/unused/agent-schedules
+```
 
-Store acceptance evidence in the repository with source-commit provenance and neutral synthetic data. Separate controlled-clock/core results from actual macOS/Linux suspension and agent-harness observations. Mark untested claims plainly. No successful test run is claimed by this initial specification commit.
+Packaging writes a timestamped snapshot under ignored `artifacts/`. `--output /absolute/directory` selects another directory. Installation builds a snapshot unless `--snapshot /absolute/existing/snapshot` is supplied. The destination must not exist. No shell profile, PATH, system service, instance state, or credential is changed.
+
+Each snapshot includes built packages, documentation, a relative `bin/agent-schedules` link, and `snapshot.json`. Its metadata records source commit, dirty status, contract digest, build time, and runtime prerequisites. The Node runtime remains external. There are no links back to the source checkout. The CLI test copies a snapshot, removes its original directory, invokes the copy from another working directory, and checks its provenance. That test requires the target runtime.
+
+Consumers pin a Git commit. Package `version` fields are inert placeholders. There is no registry publishing, semantic versioning, release train, backward-compatibility window, or migration layer.
+
+## State and removal
+
+Keep source, built code, installed snapshots, manifests/databases, and credentials in separate locations. Instance creation refuses state inside the installation tree. Removing a snapshot does not remove its instance. To upgrade, create a new snapshot and choose it explicitly. Unsupported stored formats are refused rather than migrated.
+
+Copying or restoring older state can resurrect obligations or lose accepted work. It isn't ordinary crash recovery. There is no backup-restore continuity guarantee in this draft.
+
+## Validation
+
+[Acceptance evidence](acceptance-evidence.md) maps every AS requirement to source tests and remaining work. Report the tested commit, dirty state, Node/SQLite/time-zone versions, platform, command, and result. Distinguish synthetic clock tests, real subprocess/SQLite crash tests, actual host suspension, and actual agent activation. Passing one category does not establish another.

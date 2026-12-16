@@ -1,0 +1,73 @@
+# Usage
+
+This is an implementation draft. Read the [acceptance evidence](acceptance-evidence.md) for unverified behavior and the [interface contract](spec/interface.md) for complete inputs. The CLI's `schema` command returns the same JSON Schema 2020-12 definitions that core validates.
+
+## Create an instance
+
+After a local build, invoke `node packages/cli/dist/index.mjs` or a snapshot's `bin/agent-schedules`. Every bounded command emits one result envelope. Input may be inline JSON, `@/absolute/input.json`, or `-` for stdin.
+
+```sh
+agent-schedules instance create --input '{"requestId":"instance-create-1","instanceId":"local","manifestFilePath":"/absolute/state/instance.json","storage":{"driver":"sqlite","options":{"databaseFilePath":"/absolute/state/instance.sqlite"}}}'
+agent-schedules instance get --instance /absolute/state/instance.json
+agent-schedules schema --input '{"operations":["createAction","createSchedule"]}'
+```
+
+Use your own absolute state paths. The CLI selects `--instance` first, then `AGENT_SCHEDULES_INSTANCE`. The library requires explicit context and doesn't read that environment variable. No service is installed. Schedules advance only while a foreground engine or bounded engine step runs.
+
+## Configure an action and schedule
+
+Create an action with an absolute executable, literal argument array, working directory, acceptance boundary, and replay declaration. For a harmless command-completion probe, an action input file can contain:
+
+```json
+{
+  "requestId": "action-create-1",
+  "actionId": "probe",
+  "config": {
+    "kind": "command",
+    "executableFilePath": "/absolute/node",
+    "arguments": ["-e", "process.stdin.resume();"],
+    "workingDirPath": "/absolute/workdir",
+    "acceptanceBoundary": "commandCompleted",
+    "replaySafety": {"mode": "repeatSafe"}
+  }
+}
+```
+
+Replace the executable and working directory with existing absolute paths. Then run:
+
+```sh
+agent-schedules action create --instance /absolute/state/instance.json --input @/absolute/action.json
+agent-schedules schedule create --instance /absolute/state/instance.json --input '{"requestId":"schedule-create-1","scheduleId":"probe-once","definition":{"time":{"kind":"after","delayMs":1000},"action":{"actionId":"probe"},"destination":null,"payload":{"message":"synthetic probe"}}}'
+agent-schedules engine run --instance /absolute/state/instance.json
+```
+
+Foreground run emits a start envelope and a completion envelope. SIGINT/SIGTERM requests bounded shutdown. `engine step` admits at most its `maxAttempts` input, with a bounded call budget. `engine status` and `schedule inspect` expose ownership, evaluation, pending work, and delivery evidence. A stored schedule alone doesn't prove the engine is running.
+
+## Receipts and retries
+
+Every mutation requires a request ID. Reuse that exact ID and input after a lost response. A saved receipt is resolved before current revisions or state, so replay returns the original result with `replayed:true`. Read current state separately. Reusing the same ID for different intent fails.
+
+```sh
+agent-schedules mutation status --instance /absolute/state/instance.json --input '{"requestId":"schedule-create-1"}'
+agent-schedules schedule inspect --instance /absolute/state/instance.json --input '{"scheduleId":"probe-once"}'
+agent-schedules delivery list --instance /absolute/state/instance.json --input '{"scheduleId":"probe-once"}'
+```
+
+Conditional edits require the current control or delivery revision. `delivery retry` can deliberately extend finite budgets or acknowledge possible duplication. It doesn't reset maximum lateness, first-attempt time, or a receiver's deduplication horizon. Accepted, canceled, expired, and retired work cannot be silently revived.
+
+A bare successful command exit proves command completion only. Other acceptance boundaries require the action's structured receipt. A valid receipt parser cannot establish that a real receiver fulfills its declared durable handoff or activates an agent. Test the actual integration separately.
+
+## Library
+
+```js
+import { execute, startEngine } from "/absolute/snapshot/packages/core/dist/index.mjs";
+
+const context = { instanceManifestFilePath: "/absolute/state/instance.json" };
+const status = await execute("getEngineStatus", {}, context);
+const engine = await startEngine(context);
+
+console.log(status);
+await engine.stop();
+```
+
+Named operation exports use `(input, context)` and return the same envelopes. `createScheduler` supports injected clocks, random source, adapter, time-zone resolver, and fault hooks for controlled testing. A caller-supplied store remains caller-owned. The engine closes stores it opens.
