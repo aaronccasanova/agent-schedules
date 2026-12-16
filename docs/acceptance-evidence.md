@@ -1,8 +1,21 @@
 # Acceptance evidence
 
-This draft is **not accepted as conforming**. Every applicable AS scenario is currently **not exercised on the selected Node 26 runtime**. Component tests passing on Node 22 do not satisfy that requirement. HTTP/MCP Events, real harness activation, and actual platform suspension have no acceptance claim.
+This draft is **not accepted as conforming**. CLI and snapshot installation tests pass on the selected Node 26 runtime. Full AS conformance remains unverified. Component tests passing on Node 22 do not satisfy that requirement. HTTP/MCP Events, real harness activation, and actual platform suspension have no acceptance claim.
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
+
+## Issue #2 snapshot verification
+
+Clean source commit `323019457342400b8581034db89845b3fa455fbf` passed **6 tests, 0 failures, 0 skips** on December 15, 2026. Environment: Node `v26.15.0`, macOS/arm64, native Temporal, SQLite `3.54.1`, time-zone data `2026e`, storage format `agent-schedules/sqlite-3`. This evidence update changes no tested source.
+
+```sh
+# Run with Node 26.15.0.
+node --test packages/cli/test/cli.test.mjs
+```
+
+The suite builds and packages the local source, installs it into an unused directory, removes the original snapshot, and invokes the installed command from another working directory. The installed CLI's storage formats, source commit, dirty state, and contract digest match the snapshot manifest. Fixture tests also cover relative links, file modes, and refusal of existing files, directories, and symlinks without modifying them.
+
+A separate minimal filesystem reproduction on the same runtime confirmed the original existing-root copy fails with `ERR_FS_CP_EEXIST`, while the fixed per-entry copy succeeds. The manifest now derives its format from the SQLite driver. These results address [issue #2](https://github.com/aaronccasanova/agent-schedules/issues/2). They do not establish full recurrence, engine, harness, or suspension conformance. No project dependencies were downloaded.
 
 ## PR feedback verification
 
@@ -45,11 +58,11 @@ The 17 skips comprise 14 native conformance cases, full emitted-schema integrati
 - [Regression tests](../tests/regressions.test.mjs) combine real SQLite with synthetic stored records, in-process adapters, and injected clocks/failures. They isolate review findings without substituting for recurrence conformance.
 - [Native conformance tests](../tests/conformance.test.mjs) use real isolated SQLite and an in-process adapter with a separate envelope log. Their restart helper creates a new scheduler object, not a new operating-system process. All are currently skipped.
 - [Schema integration](../packages/core/test/schema-integration.test.mjs) executes real non-Temporal instance/action/receipt operations. Its native case would also invoke a real local command, but not a real agent harness.
-- [CLI tests](../packages/cli/test/cli.test.mjs) exercise parsing/envelopes. Snapshot relocation is authored but unrun. [Recurrence tests](../packages/core/test/recurrence.test.mjs) require native Temporal and remain unrun.
+- [CLI tests](../packages/cli/test/cli.test.mjs) pass on Node 26.15.0, including parsing/envelopes and snapshot build, installation, relocation, and manifest agreement. [Recurrence tests](../packages/core/test/recurrence.test.mjs) require native Temporal and remain unrun.
 
 ## Scenario map
 
-The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` below means provisional evidence from Node 22. Every row remains **not exercised** for final acceptance unless its optional integration is explicitly outside the advertised capabilities. Test names containing AS identifiers cover only the behavior actually asserted.
+The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` below means provisional evidence from Node 22. Every row remains **incomplete** for final acceptance unless its optional integration is explicitly outside the advertised capabilities. Test names containing AS identifiers cover only the behavior actually asserted.
 
 | ID | Scenario | Existing evidence | Remaining acceptance work |
 | --- | --- | --- | --- |
@@ -81,7 +94,7 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 | AS-026 | Cleanup | P22 1,205-attempt chunk retirement, public HISTORY_RETIRED, newly eligible schedule continuation, tombstone schema, and indexed bounded candidates. | Full unresolved/active/campaign/dedup evidence matrix, cursor invariants, and native retired-occurrence query. |
 | AS-027 | Missed activation | P22 tombstone schema, pinned interior coverage, indexed historical queries, and retained/retired lookup despite a failing current rule. Native historical nominal query test authored. | All unevaluated/capacity/skipped/expired/retrying/held/accepted explanations. Resolve the skipped-reason and replay-deadline field questions. |
 | AS-028 | Command protocol | P22 all 19 command cases pass with actual local subprocesses, literal inputs, receipt validation, bounded capture, credentials, deadlines, and descendant effects. | Rerun on Node 26 and supported platforms. Synthetic receipts establish no real receiver guarantee. |
-| AS-029 | Equivalent surfaces | P22 strict schemas, non-Temporal management, CLI input modes, and byte/UTF-8 guards. Native authored batch and full schema cases authored. | Library/CLI/authored/thin-agent-tool equivalence for all required time rules, previews, and no-mutation rejection. |
+| AS-029 | Equivalent surfaces | P22 strict schemas and non-Temporal management. Node 26 CLI input modes, byte/UTF-8 guards, and installed snapshot provenance pass. Native authored batch and full schema cases authored. | Library/CLI/authored/thin-agent-tool equivalence for all required time rules, previews, and no-mutation rejection. |
 | AS-030 | Events adapter | Not implemented. Build advertises command only. | Optional follow-on. No Events conformance claim. |
 | AS-031 | Idle-agent activation | No genuine harness exercised. | Attributable queued input, actual turn request/activation, periodic repeat, and cancellation in a real integration. |
 | AS-032 | Busy/closed targets | No genuine busy/closed/restarted harness exercised. | Real queue/coalescing/defer/durability, accepted-input recovery, exact binding, and explicit launcher capability. |
@@ -93,4 +106,4 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 
 Two interface questions remain explicit: Delivery inspection is required to expose the replay-safety deadline although its complete declared field list omits it, and the nested occurrence reason needs a skipped disposition code absent from the current closed enum. The specification has not been silently amended. See [implementation boundaries](implementation.md).
 
-Next, run the authored native recurrence, emitted-schema, engine, build, and relocated-snapshot suites on the approved selected runtime. Fix failures before treating component evidence as product acceptance. Then complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.
+Next, run the authored native recurrence, emitted-schema, and engine suites on the selected runtime. The focused CLI suite has verified build, snapshot installation, and relocation. Fix failures before treating component evidence as product acceptance. Then complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.
