@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 
+import { storageFormat } from "../packages/storage-sqlite/src/index.mjs";
+
 import { build, packageNames, rootDirPath } from "./build.mjs";
 
 export function packageSnapshot(outputDirPath = path.join(rootDirPath, "artifacts")) {
@@ -24,7 +26,7 @@ export function packageSnapshot(outputDirPath = path.join(rootDirPath, "artifact
   fs.copyFileSync(path.join(rootDirPath, "README.md"), path.join(snapshotDirPath, "README.md"));
   fs.mkdirSync(path.join(snapshotDirPath, "bin"));
   fs.symlinkSync("../packages/cli/dist/index.mjs", path.join(snapshotDirPath, "bin/agent-schedules"));
-  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), `${JSON.stringify({ format: "agent-schedules/snapshot", ...metadata, storageFormats: ["agent-schedules/sqlite-2"] }, null, 2)}\n`);
+  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), `${JSON.stringify({ format: "agent-schedules/snapshot", ...metadata, storageFormats: [storageFormat] }, null, 2)}\n`);
 
   return snapshotDirPath;
 }

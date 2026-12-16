@@ -61,9 +61,68 @@ test.test("stdin rejects oversized bytes and invalid UTF-8 before parsing", () =
   assert.equal(JSON.parse(malformed.stdout).error.code, "INVALID_INPUT");
 });
 
-test.test("a copied snapshot invokes independently from its source checkout", { skip: !nativeRuntime }, (context) => {
+test.test("snapshot installation copies into an unused destination and preserves relative links", (context) => {
+  const dirPath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-schedules-install-"));
+  const snapshotDirPath = path.join(dirPath, "snapshot");
+  const destinationDirPath = path.join(dirPath, "installed");
+
+  context.after(() => fs.rmSync(dirPath, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(snapshotDirPath, "packages/cli/dist"), { recursive: true });
+  fs.mkdirSync(path.join(snapshotDirPath, "bin"));
+  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), JSON.stringify({ format: "agent-schedules/snapshot" }));
+  fs.writeFileSync(path.join(snapshotDirPath, "packages/cli/dist/index.mjs"), "// Installer fixture.\n", { mode: 0o755 });
+  fs.symlinkSync("../packages/cli/dist/index.mjs", path.join(snapshotDirPath, "bin/agent-schedules"));
+
+  const installation = childProcess.spawnSync(process.execPath, [path.join(rootDirPath, "scripts/install-snapshot.mjs"), "--snapshot", snapshotDirPath, "--destination", destinationDirPath], { encoding: "utf8" });
+
+  assert.equal(installation.status, 0, installation.stderr);
+  assert.equal(installation.stdout, `${path.join(destinationDirPath, "bin/agent-schedules")}\n`);
+  assert.equal(fs.readFileSync(path.join(destinationDirPath, "bin/agent-schedules"), "utf8"), "// Installer fixture.\n");
+  assert.equal(fs.readlinkSync(path.join(destinationDirPath, "bin/agent-schedules")), "../packages/cli/dist/index.mjs");
+  assert.equal(fs.statSync(path.join(destinationDirPath, "bin/agent-schedules")).mode & 0o777, fs.statSync(path.join(snapshotDirPath, "bin/agent-schedules")).mode & 0o777);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(destinationDirPath, "snapshot.json"), "utf8")), { format: "agent-schedules/snapshot" });
+  assert.ok(fs.existsSync(path.join(snapshotDirPath, "snapshot.json")));
+});
+
+test.test("snapshot installation refuses existing files, directories, and symlinks without changing them", (context) => {
+  const dirPath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-schedules-install-existing-"));
+  const snapshotDirPath = path.join(dirPath, "snapshot");
+  const existingDirPath = path.join(dirPath, "existing-directory");
+  const emptyDirPath = path.join(dirPath, "empty-directory");
+  const existingFilePath = path.join(dirPath, "existing-file");
+  const directoryLinkPath = path.join(dirPath, "directory-link");
+  const danglingLinkPath = path.join(dirPath, "dangling-link");
+
+  context.after(() => fs.rmSync(dirPath, { recursive: true, force: true }));
+  fs.mkdirSync(snapshotDirPath);
+  fs.writeFileSync(path.join(snapshotDirPath, "snapshot.json"), JSON.stringify({ format: "agent-schedules/snapshot" }));
+  fs.mkdirSync(existingDirPath);
+  fs.writeFileSync(path.join(existingDirPath, "retained"), "unchanged");
+  fs.mkdirSync(emptyDirPath);
+  fs.writeFileSync(existingFilePath, "unchanged");
+  fs.symlinkSync("existing-directory", directoryLinkPath);
+  fs.symlinkSync("absent-target", danglingLinkPath);
+
+  for (const destinationDirPath of [existingDirPath, emptyDirPath, existingFilePath, directoryLinkPath, danglingLinkPath]) {
+    const installation = childProcess.spawnSync(process.execPath, [path.join(rootDirPath, "scripts/install-snapshot.mjs"), "--snapshot", snapshotDirPath, "--destination", destinationDirPath], { encoding: "utf8" });
+
+    assert.equal(installation.status, 1, installation.stderr);
+    assert.equal(installation.stdout, "");
+    assert.match(installation.stderr, /The installation destination must not exist/);
+  }
+
+  assert.deepEqual(fs.readdirSync(existingDirPath), ["retained"]);
+  assert.equal(fs.readFileSync(path.join(existingDirPath, "retained"), "utf8"), "unchanged");
+  assert.deepEqual(fs.readdirSync(emptyDirPath), []);
+  assert.equal(fs.readFileSync(existingFilePath, "utf8"), "unchanged");
+  assert.equal(fs.readlinkSync(directoryLinkPath), "existing-directory");
+  assert.equal(fs.readlinkSync(danglingLinkPath), "absent-target");
+  assert.equal(fs.existsSync(path.join(dirPath, "absent-target")), false);
+});
+
+test.test("an installed snapshot invokes independently and reports its packaged storage format", { skip: !nativeRuntime }, (context) => {
   const dirPath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-schedules-snapshot-"));
-  const copiedDirPath = path.join(dirPath, "relocated");
+  const installedDirPath = path.join(dirPath, "installed");
 
   context.after(() => fs.rmSync(dirPath, { recursive: true, force: true }));
 
@@ -72,19 +131,30 @@ test.test("a copied snapshot invokes independently from its source checkout", { 
   assert.equal(packaging.status, 0, packaging.stderr);
 
   const snapshotDirPath = packaging.stdout.trim();
+  const installation = childProcess.spawnSync(process.execPath, [path.join(rootDirPath, "scripts/install-snapshot.mjs"), "--snapshot", snapshotDirPath, "--destination", installedDirPath], { encoding: "utf8" });
 
-  fs.cpSync(snapshotDirPath, copiedDirPath, { recursive: true, dereference: false, verbatimSymlinks: true });
+  assert.equal(installation.status, 0, installation.stderr);
+  assert.equal(installation.stdout, `${path.join(installedDirPath, "bin/agent-schedules")}\n`);
   fs.rmSync(snapshotDirPath, { recursive: true });
 
-  const invocation = childProcess.spawnSync(path.join(copiedDirPath, "bin/agent-schedules"), ["build"], { cwd: os.tmpdir(), encoding: "utf8", env: { PATH: path.dirname(process.execPath) } });
+  const invocation = childProcess.spawnSync(path.join(installedDirPath, "bin/agent-schedules"), ["build"], { cwd: os.tmpdir(), encoding: "utf8", env: { PATH: path.dirname(process.execPath) } });
 
   assert.equal(invocation.status, 0, invocation.stderr);
-  assert.equal(JSON.parse(invocation.stdout).data.runtime.temporalAvailable, true);
-  assert.equal(fs.readlinkSync(path.join(copiedDirPath, "bin/agent-schedules")), "../packages/cli/dist/index.mjs");
 
-  const install = childProcess.spawnSync(process.execPath, [path.join(rootDirPath, "scripts/install-snapshot.mjs"), "--snapshot", copiedDirPath, "--destination", copiedDirPath], { encoding: "utf8" });
+  const buildData = JSON.parse(invocation.stdout).data;
+  const manifest = JSON.parse(fs.readFileSync(path.join(installedDirPath, "snapshot.json"), "utf8"));
 
-  assert.notEqual(install.status, 0);
+  assert.equal(buildData.runtime.temporalAvailable, true);
+  assert.deepEqual(manifest.storageFormats, buildData.storageFormats);
+  assert.equal(manifest.sourceCommit, buildData.sourceCommit);
+  assert.equal(manifest.dirty, buildData.dirty);
+  assert.equal(manifest.contractDigest, buildData.contractDigest);
+  assert.equal(fs.readlinkSync(path.join(installedDirPath, "bin/agent-schedules")), "../packages/cli/dist/index.mjs");
+
+  const repeatedInstallation = childProcess.spawnSync(process.execPath, [path.join(rootDirPath, "scripts/install-snapshot.mjs"), "--snapshot", installedDirPath, "--destination", installedDirPath], { encoding: "utf8" });
+
+  assert.equal(repeatedInstallation.status, 1);
+  assert.match(repeatedInstallation.stderr, /The installation destination must not exist/);
 });
 
 function invoke(arguments_, input) {
