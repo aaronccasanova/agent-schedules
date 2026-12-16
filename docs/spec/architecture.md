@@ -50,7 +50,7 @@ The driver MUST provide isolation sufficient for the following atomic boundaries
 4. Attempt settlement checks the attempt ID, delivery identity, owner epoch, and applicable state. A stale result cannot revive canceled work or change a replacement delivery.
 5. Lease acquisition or takeover commits with an increased epoch. Renewal and release condition on the current owner's identity and epoch.
 
-SQLite is the first driver. Use indexed due-time and eligibility queries, short write transactions, bounded busy handling, and documented journal/durability settings. A transaction receipt must mean the configured storage durability boundary was reached. Another driver conforms only after passing the same crash and concurrency scenarios. Append-only storage alone does not establish conformance.
+SQLite is the first driver. Use indexed due-time and eligibility queries, short write transactions, bounded busy handling, and documented journal/durability settings. A transaction receipt must mean the configured storage durability boundary was reached. Exact-schedule delivery and attempt history queries must apply the schedule scope before their candidate limit and use an index that also supplies creation-position ordering. The initial upper-position lookup uses that same scope. Increasing unrelated history must not require scanning it inside one call or across additional pages. Other filters retain their bounded candidate semantics. Another driver conforms only after passing the same crash and concurrency scenarios. Append-only storage alone does not establish conformance.
 
 ## Ownership and recovery
 

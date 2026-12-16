@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
 
-export const storageFormat = "agent-schedules/sqlite-3";
+export const storageFormat = "agent-schedules/sqlite-4";
 
 const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
@@ -85,6 +85,8 @@ export async function createSqliteStore(options) {
         PRIMARY KEY(collection,id)
       );
       CREATE INDEX records_position ON records(collection,length(position),position);
+      CREATE INDEX records_schedule_position ON records(collection,schedule_id,length(position),position)
+        WHERE schedule_id IS NOT NULL;
       CREATE INDEX schedules_due ON records(collection,state,due_at);
       CREATE INDEX calendar_refresh ON records(length(position),position)
         WHERE collection='schedules' AND state!='canceled' AND json_extract(body,'$.definition.time.kind')='calendar';
@@ -154,20 +156,27 @@ function createStore(database, options) {
       return readRecord(database, collection, id);
     },
     async getReceipt(requestId) { return readRecord(database, "receipts", requestId); },
-    async getUpperPosition(collection) {
+    async getUpperPosition(collection, { scheduleId } = {}) {
       assertCollection(collection);
+
+      if (scheduleId !== undefined) {
+        return database.prepare(`SELECT position FROM records WHERE collection=? AND schedule_id=?
+          ORDER BY length(position) DESC,position DESC LIMIT 1`).get(collection, scheduleId)?.position ?? "0";
+      }
 
       return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
     },
-    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100 } = {}) {
+    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId } = {}) {
       assertCollection(collection);
 
       const upper = upperPosition ?? "9".repeat(100);
+      const scheduleClause = scheduleId === undefined ? "" : "AND schedule_id = ?";
+      const parameters = scheduleId === undefined ? [collection] : [collection, scheduleId];
 
-      return database.prepare(`SELECT body,token FROM records WHERE collection = ?
-        AND (length(position) > length(?) OR (length(position) = length(?) AND position > ?))
-        AND (length(position) < length(?) OR (length(position) = length(?) AND position <= ?))
-        ORDER BY length(position),position LIMIT ?`).all(collection, afterPosition, afterPosition, afterPosition, upper, upper, upper, limit).map(parseRecord);
+      return database.prepare(`SELECT body,token FROM records WHERE collection = ? ${scheduleClause}
+        AND (length(position),position) > (length(?),?)
+        AND (length(position),position) <= (length(?),?)
+        ORDER BY length(position),position LIMIT ?`).all(...parameters, afterPosition, afterPosition, upper, upper, limit).map(parseRecord);
     },
     async getScheduleDeliveries(scheduleId, { unresolvedOnly = false, limit = 1000 } = {}) {
       const stateClause = unresolvedOnly ? `AND state IN ('waiting','inFlight','retrying','blocked','held')` : "";

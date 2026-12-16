@@ -80,11 +80,16 @@ export async function readPage(store, operation, input, instance, now) {
   delete selection.limit;
   delete selection.cursor;
 
-  let cursor = { historyId: instance.historyId, operation, selection, upperPosition: await store.getUpperPosition(collection), afterPosition: "0" };
+  const cursor = input.cursor ? decodeCursor(input.cursor, instance, operation) : {
+    historyId: instance.historyId, operation, selection,
+    upperPosition: await store.getUpperPosition(collection, { scheduleId: selection.scheduleId }),
+    afterPosition: "0",
+  };
 
-  if (input.cursor) cursor = decodeCursor(input.cursor, instance, operation);
-
-  const candidates = await store.scanRecords(collection, { afterPosition: cursor.afterPosition, upperPosition: cursor.upperPosition, limit });
+  const candidates = await store.scanRecords(collection, {
+    afterPosition: cursor.afterPosition, upperPosition: cursor.upperPosition, limit,
+    scheduleId: cursor.selection.scheduleId,
+  });
   const items = [];
   let afterPosition = cursor.afterPosition;
   let stoppedForBytes = false;
