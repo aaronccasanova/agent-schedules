@@ -2,7 +2,7 @@
 
 Durable scheduling primitives for agents. Store a time rule, action, and payload, then deliver according to explicit recovery and retry policies. Agents, people, and programs share the same core through tools, a CLI, and a library.
 
-The initial implementation is available for review. It includes the core, SQLite driver, foreground engine, command adapter, CLI, schemas, and local snapshot tools. Native Node 26 recurrence/engine and relocated-snapshot validation is still pending. See the [acceptance evidence](docs/acceptance-evidence.md) before using this draft for important obligations.
+The initial implementation is available for review. It includes the core, SQLite driver, foreground engine, command adapter, CLI, schemas, and local snapshot tools. Native Node 26 CLI and snapshot installation tests pass. Full recurrence/engine validation is still pending. See the [acceptance evidence](docs/acceptance-evidence.md) before using this draft for important obligations.
 
 ## Specification
 

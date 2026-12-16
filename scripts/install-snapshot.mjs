@@ -15,7 +15,7 @@ for (let index = 0; index < arguments_.length; index += 2) {
 const destinationDirPath = options["--destination"];
 
 if (!destinationDirPath || !path.isAbsolute(destinationDirPath)) throw new Error("An explicit absolute destination is required.");
-if (fs.existsSync(destinationDirPath)) throw new Error("The installation destination must not exist.");
+if (fs.lstatSync(destinationDirPath, { throwIfNoEntry: false })) throw new Error("The installation destination must not exist.");
 
 const snapshotDirPath = options["--snapshot"] ?? packageSnapshot();
 const manifest = JSON.parse(fs.readFileSync(path.join(snapshotDirPath, "snapshot.json"), "utf8"));
@@ -23,5 +23,9 @@ const manifest = JSON.parse(fs.readFileSync(path.join(snapshotDirPath, "snapshot
 if (manifest.format !== "agent-schedules/snapshot") throw new Error("Unsupported snapshot format.");
 
 fs.mkdirSync(destinationDirPath, { recursive: false });
-fs.cpSync(snapshotDirPath, destinationDirPath, { recursive: true, dereference: false, verbatimSymlinks: true, force: false, errorOnExist: true });
+
+for (const entryName of fs.readdirSync(snapshotDirPath)) {
+  fs.cpSync(path.join(snapshotDirPath, entryName), path.join(destinationDirPath, entryName), { recursive: true, dereference: false, verbatimSymlinks: true, force: false, errorOnExist: true });
+}
+
 process.stdout.write(`${path.join(destinationDirPath, "bin/agent-schedules")}\n`);
