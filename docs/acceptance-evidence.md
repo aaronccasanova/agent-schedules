@@ -6,7 +6,7 @@ The current implementation targets Node >=26.15.0 with native Temporal and built
 
 ## Issue #8 ownership loss verification
 
-Implementation `42620895eb2ddcbc764619d8a89fbf95d525dd80` passed the build and all **212 tests with zero failures or skips** on December 16, 2026, using macOS arm64, Node `v26.15.0`, native Temporal, and SQLite `3.54.1`. The storage format remains `agent-schedules/sqlite-4`. Run `node scripts/build.mjs` followed by `node --test packages/*/test/*.test.mjs tests/*.test.mjs` with the installed runtime.
+Implementation `f0aca72ca05bdbafd8d2a52b2092d4be146f5366` passed the build and all **215 tests with zero failures or skips** on December 16, 2026, using macOS arm64, Node `v26.15.0`, native Temporal, and SQLite `3.54.1`. The storage format remains `agent-schedules/sqlite-4`. Run `node scripts/build.mjs` followed by `node --test packages/*/test/*.test.mjs tests/*.test.mjs` with the installed runtime.
 
 On baseline `a4074ceaf6e7e2e89dee44888c2031dfdc37498b`, pausing an idle foreground CLI process with `SIGSTOP` for 10.5 seconds left an expired lease at epoch 1. After `SIGCONT` the process exited 5 with `ENGINE_BUSY` and outcome `unknown`. The error gave only the expected ownership. After conditional release, status showed `stopped` with no owner at epoch 1.
 
@@ -14,10 +14,12 @@ The same experiment against the fix used a fresh SQLite instance for each run, d
 
 | Before resuming the old engine | Terminal renewal observation | Subsequent status |
 | --- | --- | --- |
-| No competitor | `leaseExpired`, matching ID and epoch 1, check 544 ms after expiry | Stopped at epoch 1 |
+| No competitor | `leaseExpired`, matching ID and epoch 1, check 540 ms after expiry | Stopped at epoch 1 |
 | A second SDK engine acquired the lease | `ownerChanged`, successor ID and epoch 2 | Successor still running at epoch 2 |
 
-The [16 regression cases](../tests/engine-ownership-loss.test.mjs) use isolated SQLite storage, a controlled clock, and injected adapters where applicable. Fourteen failed on the baseline. Acquisition refusal and opaque error details already passed. Coverage includes exact expiry, owner ID reuse, absent and oversized evidence, release and observation faults, rejected invocation checks, and settlement after an adapter failure. In two concurrent cases, the first settlement lost ownership while a second admission or final check was returning. Each case made one adapter call, retained both attempt IDs, and recovered both attempts with no additional invocation.
+The [19 regression cases](../tests/engine-ownership-loss.test.mjs) use isolated SQLite storage, a controlled clock, and injected adapters where applicable. Seventeen failed on the baseline. Acquisition refusal and opaque error details already passed. Coverage includes exact expiry, owner ID reuse, absent and oversized evidence, release and observation faults, rejected invocation checks, and settlement after an adapter failure. In two concurrent cases, the first settlement lost ownership while a second admission or final check was returning. Each case made one adapter call, retained both attempt IDs, and recovered both attempts with no additional invocation.
+
+A synthetic driver also supplied a large decimal epoch near the 2,048-byte observation limit. The first implementation accepted the input before UTC normalization and classification expanded it. Final observations of exactly 2,048 bytes now pass. Those that would reach 2,049 or 2,054 bytes yield a bounded unknown cause.
 
 These checks exercise process suspension and controlled engine races. They leave host sleep, real external effects during takeover, and renewal under growing load unverified.
 
