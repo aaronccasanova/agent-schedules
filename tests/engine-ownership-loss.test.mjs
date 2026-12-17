@@ -149,6 +149,44 @@ for (const malformed of [false, true]) {
   });
 }
 
+for (const observationBytes of [2048, 2049, 2054]) {
+  test.test(`the final classified renewal observation respects its bound at ${observationBytes} bytes`, async (context) => {
+    const fixture = await createFixture(context);
+    const store = Object.create(fixture.store);
+    const observation = {
+      operation: "renewLease", checkedAt: expiresAt, leaseExpiresAt: expiresAt,
+      observedOwnerId: "successor", observedOwnerEpoch: "",
+    };
+    const fixedBytes = Buffer.byteLength(JSON.stringify({ ...observation, reason: "ownerChanged" }));
+
+    observation.observedOwnerEpoch = "9".repeat(observationBytes - fixedBytes);
+
+    // Normalizing the short timestamp adds four bytes. Classifying the reason adds five.
+    if (observationBytes === 2054) observation.checkedAt = expiresAt.replace(".000Z", "Z");
+
+    assert.ok(Buffer.byteLength(JSON.stringify({ ...observation, reason: "unknown" })) <= 2048);
+    store.renewLease = async () => {
+      const error = createError("ENGINE_BUSY", "Ownership could not be confirmed.", {}, true);
+
+      error.ownershipObservation = observation;
+      throw error;
+    };
+
+    const engine = await fixture.scheduler.startEngine(store);
+    const result = await engine.completion;
+
+    assertOwnershipLoss(result, engine.started.data);
+
+    if (observationBytes === 2048) {
+      assert.deepEqual(result.error.details.ownershipLoss, { ...observation, reason: "ownerChanged" });
+      return;
+    }
+
+    assert.equal(result.error.details.ownershipLoss.reason, "unknown");
+    assert.equal(result.error.details.ownershipLoss.observedOwnerEpoch, null);
+  });
+}
+
 test.test("ownership diagnostics preserve opaque details for other failures", () => {
   for (const details of [null, ["evidence"], { statusOperation: "getEngineStatus" }]) {
     validateResource("Error", { code: "STORAGE_UNAVAILABLE", outcome: "unknown", retryable: true, message: "Unavailable.", details });

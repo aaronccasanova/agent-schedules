@@ -340,25 +340,24 @@ function createEngineFailure(error, owner, startupPhase) {
 }
 
 function getOwnershipLoss(error, owner) {
-  let ownershipLoss;
-
   try {
-    ownershipLoss = validateResource("OwnershipLoss", { ...error.ownershipObservation, reason: "unknown" }, { normalize: true });
+    const ownershipLoss = validateResource("OwnershipLoss", { ...error.ownershipObservation, reason: "unknown" }, { normalize: true });
+
+    if (ownershipLoss.observedOwnerEpoch !== null && BigInt(ownershipLoss.observedOwnerEpoch) > BigInt(owner.ownerEpoch)) {
+      ownershipLoss.reason = "ownerChanged";
+    } else if (ownershipLoss.observedOwnerId === owner.ownerId && ownershipLoss.observedOwnerEpoch === owner.ownerEpoch
+      && ownershipLoss.leaseExpiresAt && ownershipLoss.checkedAt && ownershipLoss.leaseExpiresAt <= ownershipLoss.checkedAt) {
+      ownershipLoss.reason = "leaseExpired";
+    }
+
+    // UTC normalization and the classified reason can increase the serialized size.
+    return validateResource("OwnershipLoss", ownershipLoss);
   } catch {
     return {
       reason: "unknown", operation: null, checkedAt: null,
       observedOwnerId: null, observedOwnerEpoch: null, leaseExpiresAt: null,
     };
   }
-
-  if (ownershipLoss.observedOwnerEpoch !== null && BigInt(ownershipLoss.observedOwnerEpoch) > BigInt(owner.ownerEpoch)) {
-    ownershipLoss.reason = "ownerChanged";
-  } else if (ownershipLoss.observedOwnerId === owner.ownerId && ownershipLoss.observedOwnerEpoch === owner.ownerEpoch
-    && ownershipLoss.leaseExpiresAt && ownershipLoss.checkedAt && ownershipLoss.leaseExpiresAt <= ownershipLoss.checkedAt) {
-    ownershipLoss.reason = "leaseExpired";
-  }
-
-  return ownershipLoss;
 }
 
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
