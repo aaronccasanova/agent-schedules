@@ -58,6 +58,8 @@ The lease serializes engine admission, not all client activity. Management opera
 
 Every engine mutation carries the owner epoch. An engine that loses or cannot confirm ownership MUST stop admitting new invocations. Storage rejects its later state changes. An action admitted before ownership loss may already be executing, and a suspended process may resume after takeover. Fencing protects durable state. It cannot undo an external effect or promise exactly-once execution. Recovery treats abandoned in-flight attempts according to the uncertain-effect policy.
 
+When a transaction rejects an ownership check, preserve the compared lease fields and check time in that transaction's error. A later read may observe release or a new epoch. Report the first failure through engine completion, including failures during asynchronous invocation checks and settlement. Keep conditional release and recovery unchanged.
+
 Immediately before invocation, recheck ownership, attempt identity, current schedule state, cancellation, and expiry. Abort invocation when this check fails. The check cannot be atomic with an external effect: cancellation or takeover can still race after it succeeds. Adapter contracts and diagnostics must preserve that limitation.
 
 Reconcile on startup, after relevant committed changes, and periodically. Timers and file notifications reduce latency. Durable evaluation positions, delivery state, and retry times determine recovery. A process cannot execute while the machine sleeps. On return, it evaluates elapsed time under the schedule's explicit catch-up and expiry policies.

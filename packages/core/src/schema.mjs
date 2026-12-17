@@ -215,6 +215,15 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   Delivery: createObjectSchema({...deliverySummaryProperties, action: createReferenceSchema('ActionBinding'), destination: destinationSchema, payload: payloadSchema, policies: createReferenceSchema('Policies'), occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'), acceptanceReceipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), retryCampaign: createNullableSchema(createObjectSchema({campaignId: createReferenceSchema('ID'), requestedAt: createReferenceSchema('Instant'), additionalAttempts: integerSchema, additionalDurationMs: durationSchema, allowPossibleDuplicate: booleanSchema, effectiveMaxAttempts: createNullableSchema(positiveIntegerSchema), effectiveRetryDeadlineAt: nullableInstantSchema})), terminalAt: nullableInstantSchema}),
   Attempt: attemptSchema,
   EngineStatus: engineStatusSchema,
+  OwnershipLoss: {
+    ...createObjectSchema({
+      reason: {enum: ['leaseExpired', 'ownerChanged', 'unknown']},
+      operation: createNullableSchema({enum: ['renewLease', 'dispatchCursor', 'checkInvocation', 'evaluation', 'admission', 'settlement', 'reconciliation']}),
+      checkedAt: nullableInstantSchema, observedOwnerId: nullableIdSchema,
+      observedOwnerEpoch: createNullableSchema(createReferenceSchema('Decimal')), leaseExpiresAt: nullableInstantSchema,
+    }),
+    'x-maxJsonBytes': 2_048,
+  },
   DefinitionsDocument: createObjectSchema({format: {const: 'agent-schedules/definitions'}, operations: {type: 'array', maxItems: 100, items: definitionsEntrySchema}}),
   MutationTombstone: createObjectSchema({requestId: createReferenceSchema('ID'), instanceId: createReferenceSchema('ID'), operation: createStringSchema(128), recordedAt: createReferenceSchema('Instant'), resourceIds: {type: 'array', items: createReferenceSchema('ID')}}),
   MutationResult: {oneOf: ['createInstance', 'updateInstanceSettings', 'createAction', 'updateAction', 'createSchedule', 'updateSchedule', 'updateScheduleMetadata', 'pauseSchedule', 'resumeSchedule', 'cancelSchedule', 'retryDelivery', 'applyDefinitions', 'pruneHistory'].map((operation) => createReferenceSchema(`${operation}:result`))},

@@ -34,14 +34,7 @@ export function buildStoreCleanupFailure(result) {
   if (isEngineOperation) {
     details.statusOperation = "getEngineStatus";
     details.engine = result.data.engine;
-    details.uncertainAttemptIds = result.data.uncertainAttemptIds;
-
-    if (Buffer.byteLength(JSON.stringify(details)) > limits.errorDetailsBytes) {
-      delete details.uncertainAttemptIds;
-      details.uncertainAttemptIdsTruncated = true;
-      details.uncertainAttemptCount = result.data.uncertainAttemptIds.length;
-      details.attemptsQuery = { operation: "listAttempts", input: {} };
-    }
+    addUncertainAttempts(details, result.data.uncertainAttemptIds);
   }
 
   if (result.requestId !== null) {
@@ -54,6 +47,17 @@ export function buildStoreCleanupFailure(result) {
   );
 
   return buildResult(result.operation, { requestId: result.requestId }, result.instanceId, result.observedAt, null, error);
+}
+
+export function addUncertainAttempts(details, uncertainAttemptIds) {
+  details.uncertainAttemptIds = uncertainAttemptIds;
+
+  if (Buffer.byteLength(JSON.stringify(details)) <= limits.errorDetailsBytes) return;
+
+  delete details.uncertainAttemptIds;
+  details.uncertainAttemptIdsTruncated = true;
+  details.uncertainAttemptCount = uncertainAttemptIds.length;
+  details.attemptsQuery = { operation: "listAttempts", input: {} };
 }
 
 export function stripInternal(value) {

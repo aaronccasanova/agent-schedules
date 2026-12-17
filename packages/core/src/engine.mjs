@@ -1,8 +1,9 @@
-import { addChange, addExpectation, addTime, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
+import { addChange, addExpectation, addTime, addUncertainAttempts, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { observeEngine } from "./observations.mjs";
 import { resourceSchemas } from "./schema.mjs";
+import { validateResource } from "./validation.mjs";
 
 export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
   let owner = { ownerId: createId(), ownerEpoch: null };
@@ -24,6 +25,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
   const active = new Map();
   const uncertainAttemptIds = new Set();
+  let failure = null;
   let stopRequested = false;
   let attemptsStarted = 0;
   let attemptsSettled = 0;
@@ -62,7 +64,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     } catch (error) {
       try { await onClose?.(); } catch {}
 
-      throw createEngineFailure(error, owner);
+      throw failure ?? createEngineFailure(error, owner);
     }
 
     try {
@@ -75,10 +77,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   }
 
   async function runLoop() {
-    let failure = null;
-
     try {
-      while (true) {
+      while (!failure) {
         const now = getNow(runtime.clock);
         const monotonicNow = runtime.clock.monotonicNow();
 
@@ -149,16 +149,27 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           let scanned = 0;
 
           for (const delivery of eligible) {
-            if (attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
+            if (failure || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
 
             if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchWrapUpperPosition)) break;
 
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
 
-            const admission = await admitDelivery(store, delivery, instance, owner, runtime, now);
+            const admission = await prepareAdmission(store, delivery, instance, owner, runtime, now);
 
+            if (failure || stopRequested) break;
             if (!admission) continue;
+
+            const admissionCommit = await store.admitAttempt(admission.plan);
+
+            if (!admissionCommit.committed) continue;
+
+            // A concurrent settlement can lose ownership while this claim is committing.
+            if (failure) {
+              uncertainAttemptIds.add(admission.attempt.attemptId);
+              break;
+            }
 
             attemptsStarted += 1;
             progressed = true;
@@ -170,6 +181,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             invocation.promise = invokeDelivery(admission, invocation).finally(() => active.delete(admission.attempt.attemptId));
           }
 
+          if (failure) break;
           if (scanned) await store.advanceDispatchCursor(owner, now, dispatchPosition);
           if (scanned === instance.settings.admissionBatchSize || (step && !dispatchWrapped && scanned > 0)) progressed = true;
 
@@ -187,8 +199,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         await runtime.wait(progressed ? 0 : 25);
       }
     } catch (error) {
-      failure = createEngineFailure(error, owner);
-      stoppedReason = failure.code === "ENGINE_BUSY" ? "ownershipLost" : "error";
+      failure ??= createEngineFailure(error, owner);
     } finally {
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
@@ -196,11 +207,26 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       }
 
       // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
-      await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
-      await store.releaseLease(owner).catch(() => {});
+      try {
+        await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
+      } catch (error) {
+        failure ??= createEngineFailure(error, owner);
+      }
+
+      try { await store.releaseLease(owner); } catch {}
     }
 
     const now = getNow(runtime.clock);
+    const operation = step ? "stepEngine" : "runEngine";
+
+    if (failure) {
+      if (failure.code === "ENGINE_BUSY" && uncertainAttemptIds.size) {
+        addUncertainAttempts(failure.details, [...uncertainAttemptIds]);
+      }
+
+      return buildResult(operation, {}, started.instanceId, now, null, failure);
+    }
+
     const instance = await store.getInstance();
     const engine = await observeEngine(store, now);
     const data = step ? {
@@ -208,9 +234,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       remainingDue: engine.unevaluatedScheduleCount > 0 || engine.unresolvedDeliveryCount > 0,
       nextEvaluationAt: engine.nextEvaluationAt, stoppedReason, engine,
     } : { engine, uncertainAttemptIds: [...uncertainAttemptIds] };
-    const result = buildResult(step ? "stepEngine" : "runEngine", {}, instance.instanceId, now, data, failure);
 
-    return result;
+    return buildResult(operation, {}, instance.instanceId, now, data);
   }
 
   async function recoverAttempts(now) {
@@ -231,19 +256,29 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   }
 
   async function invokeDelivery(admission, invocation) {
+    let invokingAdapter = false;
+
     try {
       const mayInvoke = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+
+      if (failure || invocation.controller.signal.aborted) {
+        uncertainAttemptIds.add(admission.attempt.attemptId);
+        return;
+      }
+
       let evidence;
 
       if (!mayInvoke) {
         evidence = { outcome: "canceledBeforeInvocation", effect: "none", startedAt: null, code: "ADMISSION_INVALIDATED", diagnostic: "Invocation was prevented by a final state check." };
       } else {
         runtime.fault?.("invocation:beforeEffect");
+        invokingAdapter = true;
         evidence = await runtime.adapter(admission.action.config, admission.envelope, {
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
           attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
         });
+        invokingAdapter = false;
         runtime.fault?.("invocation:afterEffect");
       }
 
@@ -259,14 +294,25 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     } catch (error) {
       if (step) uncertainAttemptIds.add(admission.attempt.attemptId);
 
-      if (error.code === "ENGINE_BUSY") {
-        stopRequested = true;
-        stoppedReason = "ownershipLost";
-        return;
-      }
+      if (!invokingAdapter && recordOwnershipLoss(error, admission.attempt.attemptId)) return;
 
-      await settleEvidence(store, owner, admission.attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." }, runtime, getNow(runtime.clock)).catch(() => {});
+      try {
+        const evidence = { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." };
+
+        if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, getNow(runtime.clock))) attemptsSettled += 1;
+      } catch (settlementError) {
+        recordOwnershipLoss(settlementError, admission.attempt.attemptId);
+      }
     }
+  }
+
+  function recordOwnershipLoss(error, attemptId) {
+    if (error?.code !== "ENGINE_BUSY") return false;
+
+    uncertainAttemptIds.add(attemptId);
+    failure ??= createEngineFailure(error, owner);
+
+    return true;
   }
 }
 
@@ -274,12 +320,15 @@ function createEngineFailure(error, owner, startupPhase) {
   const hasKnownErrorCode = resourceSchemas.Error.properties.code.enum.includes(error?.code);
   const acquisitionOutcome = owner.ownerEpoch !== null ? "committed"
     : hasKnownErrorCode && error.outcome === "noEffect" ? "notCommitted" : "unknown";
+  const ownershipLost = !startupPhase && error?.code === "ENGINE_BUSY";
   const details = {
-    ...(hasKnownErrorCode ? error.details : {}),
+    ...(hasKnownErrorCode && !ownershipLost ? error.details : {}),
     ...(startupPhase ? { startupPhase } : {}),
     acquisitionOutcome, expectedOwnerId: owner.ownerId, expectedOwnerEpoch: owner.ownerEpoch,
     statusOperation: "getEngineStatus",
   };
+
+  if (ownershipLost) details.ownershipLoss = getOwnershipLoss(error, owner);
 
   return createError(
     hasKnownErrorCode ? error.code : "INTERNAL_ERROR",
@@ -288,6 +337,27 @@ function createEngineFailure(error, owner, startupPhase) {
     hasKnownErrorCode ? error.retryable ?? false : false,
     acquisitionOutcome === "notCommitted" ? "noEffect" : "unknown",
   );
+}
+
+function getOwnershipLoss(error, owner) {
+  try {
+    const ownershipLoss = validateResource("OwnershipLoss", { ...error.ownershipObservation, reason: "unknown" }, { normalize: true });
+
+    if (ownershipLoss.observedOwnerEpoch !== null && BigInt(ownershipLoss.observedOwnerEpoch) > BigInt(owner.ownerEpoch)) {
+      ownershipLoss.reason = "ownerChanged";
+    } else if (ownershipLoss.observedOwnerId === owner.ownerId && ownershipLoss.observedOwnerEpoch === owner.ownerEpoch
+      && ownershipLoss.leaseExpiresAt && ownershipLoss.checkedAt && ownershipLoss.leaseExpiresAt <= ownershipLoss.checkedAt) {
+      ownershipLoss.reason = "leaseExpired";
+    }
+
+    // UTC normalization and the classified reason can increase the serialized size.
+    return validateResource("OwnershipLoss", ownershipLoss);
+  } catch {
+    return {
+      reason: "unknown", operation: null, checkedAt: null,
+      observedOwnerId: null, observedOwnerEpoch: null, leaseExpiresAt: null,
+    };
+  }
 }
 
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
@@ -327,7 +397,7 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
   return deliveries.at(-1)?.position ?? "0";
 }
 
-async function admitDelivery(store, delivery, instance, owner, runtime, now) {
+async function prepareAdmission(store, delivery, instance, owner, runtime, now) {
   const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
   if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return null;
@@ -367,11 +437,7 @@ async function admitDelivery(store, delivery, instance, owner, runtime, now) {
   addChange(plan, "deliveries", nextDelivery);
   addChange(plan, "attempts", attempt);
 
-  const admission = await store.admitAttempt(plan);
-
-  if (!admission.committed) return null;
-
-  return { delivery: nextDelivery, attempt, action, envelope };
+  return { plan, delivery: nextDelivery, attempt, action, envelope };
 }
 
 export function buildCommandEnvelope(instance, delivery, attempt) {
