@@ -216,7 +216,7 @@ function createStore(database, options) {
     },
     async advanceDispatchCursor(owner, now, queuePosition) {
       return transact(database, options, "dispatchCursor", () => {
-        const lease = assertOwner(database, owner, now);
+        const lease = assertOwner(database, owner, now, "dispatchCursor");
 
         writeLease(database, { ...lease, lastDeliveryPosition: queuePosition });
       });
@@ -287,7 +287,7 @@ function createStore(database, options) {
     },
     async renewLease(owner, now) {
       return transact(database, options, "renewLease", () => {
-        const lease = assertOwner(database, owner, now);
+        const lease = assertOwner(database, owner, now, "renewLease");
 
         lease.lastHeartbeatAt = now;
         lease.leaseExpiresAt = addTime(now, 10000);
@@ -309,7 +309,7 @@ function createStore(database, options) {
     },
     async checkInvocation({ owner, attemptId, now }) {
       return transact(database, options, "checkInvocation", () => {
-        assertOwner(database, owner, now);
+        assertOwner(database, owner, now, "checkInvocation");
 
         const attempt = readRecord(database, "attempts", attemptId);
         const delivery = attempt && readRecord(database, "deliveries", attempt.deliveryId);
@@ -344,7 +344,7 @@ function commitPlan(database, options, family, plan) {
       if (receipt) return { committed: false, receipt };
     }
 
-    if (plan.owner) assertOwner(database, plan.owner, plan.now);
+    if (plan.owner) assertOwner(database, plan.owner, plan.now, family);
 
     for (const expectation of plan.expectations ?? []) {
       const current = expectation.collection === "instance" || expectation.collection === "counters"
@@ -510,12 +510,20 @@ function writeLease(database, lease) {
   database.prepare("UPDATE lease SET body=? WHERE id=1").run(JSON.stringify(lease));
 }
 
-function assertOwner(database, owner, now) {
+function assertOwner(database, owner, now, operation) {
   const lease = readLease(database);
 
-  if (lease.ownerId !== owner.ownerId || lease.ownerEpoch !== owner.ownerEpoch || lease.leaseExpiresAt <= now) throw createError("ENGINE_BUSY", "Engine ownership is no longer valid.", true);
+  if (lease.ownerId === owner.ownerId && lease.ownerEpoch === owner.ownerEpoch && lease.leaseExpiresAt > now) return lease;
 
-  return lease;
+  // Capture only what this transaction checked. Release or takeover can change the next read.
+  const error = createError("ENGINE_BUSY", "Engine ownership is no longer valid.", true);
+
+  error.ownershipObservation = {
+    operation, checkedAt: now, observedOwnerId: lease.ownerId,
+    observedOwnerEpoch: lease.ownerEpoch, leaseExpiresAt: lease.leaseExpiresAt,
+  };
+
+  throw error;
 }
 
 function countUnresolved(database, scheduleId) {

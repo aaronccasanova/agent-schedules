@@ -53,6 +53,14 @@ Every successful bounded result must fit the response limit. A mutation validate
 
 Engine acquisition and subsequent startup failures include `details.startupPhase` (`acquisition`, `initialization`, or `observation`), `acquisitionOutcome` (`notCommitted`, `committed`, or `unknown`), `expectedOwnerId`, `expectedOwnerEpoch`, and `statusOperation: "getEngineStatus"`. The expected epoch is null until acquisition returns successfully. An acquisition failure preserves a proven `noEffect` outcome. An ambiguous acquisition reports `unknown`, without claiming a committed epoch. After acquisition succeeds, every failure reports invocation outcome `unknown`, even if the failing read itself had no effect or a later release succeeds. The committed epoch is already a durable change. Later loop and completion failures retain the ownership details and omit `startupPhase`.
 
+After startup, a rejected ownership check fails `runEngine` or `stepEngine` with `ENGINE_BUSY` and outcome `unknown`. The original expected owner and epoch stay in `details`. The `details.ownershipLoss` observation follows the `OwnershipLoss` resource schema and contains `{operation,reason,checkedAt,observedOwnerId,observedOwnerEpoch,leaseExpiresAt}` and fits 2,048 JSON bytes. The operation identifies the rejected transaction (`renewLease`, `dispatchCursor`, `checkInvocation`, `evaluation`, `admission`, `settlement`, or `reconciliation`). The check compares the stored expiry with the operation's UTC input `checkedAt`. Missing fields use null.
+
+- `leaseExpired` requires the expected owner ID and epoch and an expiry at or before `checkedAt`.
+- `ownerChanged` requires a greater epoch. A successor may already have released its lease or reused the same owner ID.
+- `unknown` covers insufficient evidence. Missing, invalid, or oversized observations yield null fields and this reason.
+
+This observation describes a past check. It cannot authorize a restart, diagnose why a renewal was missed, or establish an external effect. Query current status before recovery. When the failure interrupts attempts, the error includes their uncertain IDs or the same bounded recovery cue as a cleanup failure. An adapter's own error code cannot establish loss of engine ownership.
+
 A startup failure returns no engine handle and does not start the dispatch loop. It leaves any acquired lease to expire normally. Inspect status before restarting. A still-active lease may cause an immediate retry to return `ENGINE_BUSY`. Startup errors preserve structured cause diagnostics and use a bounded generic message for unclassified failures.
 
 The bounded dispatcher rejects `runEngine` with `INVALID_INPUT` and a cue to use `startEngine`. The CLI exposes foreground `engine run` and handles SIGINT/SIGTERM through `stop()`.
