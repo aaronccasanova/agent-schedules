@@ -4,6 +4,23 @@ This draft is **not accepted as conforming**. CLI and snapshot installation test
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
 
+## Issue #8 ownership loss verification
+
+Implementation `42620895eb2ddcbc764619d8a89fbf95d525dd80` passed the build and all **212 tests with zero failures or skips** on December 16, 2026, using macOS arm64, Node `v26.15.0`, native Temporal, and SQLite `3.54.1`. The storage format remains `agent-schedules/sqlite-4`. Run `node scripts/build.mjs` followed by `node --test packages/*/test/*.test.mjs tests/*.test.mjs` with the installed runtime.
+
+On baseline `a4074ceaf6e7e2e89dee44888c2031dfdc37498b`, pausing an idle foreground CLI process with `SIGSTOP` for 10.5 seconds left an expired lease at epoch 1. After `SIGCONT` the process exited 5 with `ENGINE_BUSY` and outcome `unknown`. The error gave only the expected ownership. After conditional release, status showed `stopped` with no owner at epoch 1.
+
+The same experiment against the fix used a fresh SQLite instance for each run, default settings, a real clock, and no scheduled actions. Both runs retained exit 5 and the original error code and outcome.
+
+| Before resuming the old engine | Terminal renewal observation | Subsequent status |
+| --- | --- | --- |
+| No competitor | `leaseExpired`, matching ID and epoch 1, check 544 ms after expiry | Stopped at epoch 1 |
+| A second SDK engine acquired the lease | `ownerChanged`, successor ID and epoch 2 | Successor still running at epoch 2 |
+
+The [16 regression cases](../tests/engine-ownership-loss.test.mjs) use isolated SQLite storage, a controlled clock, and injected adapters where applicable. Fourteen failed on the baseline. Acquisition refusal and opaque error details already passed. Coverage includes exact expiry, owner ID reuse, absent and oversized evidence, release and observation faults, rejected invocation checks, and settlement after an adapter failure. In two concurrent cases, the first settlement lost ownership while a second admission or final check was returning. Each case made one adapter call, retained both attempt IDs, and recovered both attempts with no additional invocation.
+
+These checks exercise process suspension and controlled engine races. They leave host sleep, real external effects during takeover, and renewal under growing load unverified.
+
 ## Issue #6 schedule history verification
 
 Implementation commit `c76fb2abbd9e88e3c1de901dba5a339b53c09bd1` scopes delivery and attempt pagination to an exact schedule before the candidate limit. Its regression suite is [history-pagination.test.mjs](../tests/history-pagination.test.mjs). On December 16, the build and full authored suite passed **196 tests, 0 failures, 0 skips** on Node `v26.15.0`, macOS/arm64, SQLite `3.54.1`, and native Temporal. All ten added history tests pass. The commands use installed tooling and fetch no dependencies:
@@ -137,7 +154,7 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 | AS-021 | Freshness recipe | Native short interval buffer analogue authored. | Full zoned weekday recipe with engine running versus stopped, then explicit ten-hour lateness. |
 | AS-022 | Pinned revisions | P22 action revision lookup/replay and credential reread. Native explicit schedule rebind case authored. | A-buffer retention after B is registered, cross-binding coalescing rejection, and integrated credential rotation. |
 | AS-023 | Transaction crashes | P22 real subprocess exits before/after management, evaluation, admission, and settlement commits. Initialization throws/recovery and bounded SQLITE_BUSY tested. | Engine process crashes before invocation and after independent external effect, uncertain storage commits, and frozen delivery recovery. |
-| AS-024 | Ownership/fencing | P22 lease expiry, renewal, takeover, stale writes, two-connection contention. | Two live engines, controlled stall around effect boundary, stale settlement after takeover, and renewal under growing history/load. |
+| AS-024 | Ownership/fencing | P22 lease and contention tests. [Issue #8](#issue-8-ownership-loss-verification) adds two live idle engines, rejected ownership observations, and overlapping dispatch checks. | Real effect and stale settlement during takeover, renewal under growing history/load. |
 | AS-025 | Saturation | P22 capacity rejection, retry capacity, paused-prefix dispatch, and durable calendar-refresh rotation through canceled history. Experimental Node 24 verifies materialization after queue wrap. Native A-only capacity case authored. | Healthy schedule B behind saturated A, backlog inspection, supported release/restart, and dispatch/per-schedule limits. |
 | AS-026 | Cleanup | P22 1,205-attempt chunk retirement, public HISTORY_RETIRED, newly eligible schedule continuation, tombstone schema, and indexed bounded candidates. | Full unresolved/active/campaign/dedup evidence matrix, cursor invariants, and native retired-occurrence query. |
 | AS-027 | Missed activation | P22 tombstone schema, pinned interior coverage, indexed historical queries, and retained/retired lookup despite a failing current rule. Native historical nominal query test authored. | All unevaluated/capacity/skipped/expired/retrying/held/accepted explanations. Resolve the skipped-reason and replay-deadline field questions. |
