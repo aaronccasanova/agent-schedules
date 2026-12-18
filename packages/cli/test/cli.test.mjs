@@ -3,6 +3,7 @@ import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as sqlite from "node:sqlite";
 import * as test from "node:test";
 import * as url from "node:url";
 
@@ -31,6 +32,53 @@ test.test("CLI emits one envelope, maps input errors, and never guesses file inp
   }
 
   assert.equal(JSON.parse(invoke(["schedule", "list"]).stdout).error.code, "INSTANCE_REQUIRED");
+});
+
+test.test("instance get reports retryable storage contention while another process holds an exclusive lock", (context) => {
+  const instanceDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "agent-schedules-cli-"));
+  const manifestFilePath = path.join(instanceDirPath, "instance.json");
+  const databaseFilePath = path.join(instanceDirPath, "instance.sqlite");
+
+  context.after(() => fs.rmSync(instanceDirPath, { recursive: true, force: true }));
+
+  const input = {
+    requestId: "create-instance", instanceId: "test", manifestFilePath,
+    storage: { driver: "sqlite", options: { databaseFilePath } },
+  };
+  const creation = invoke(["instance", "create", "--input", JSON.stringify(input)]);
+
+  assert.equal(creation.status, 0, creation.stdout);
+
+  const getInstanceArguments = ["instance", "get", "--instance", manifestFilePath];
+  const before = invoke(getInstanceArguments);
+
+  assert.equal(before.status, 0, before.stdout);
+
+  const holder = new sqlite.DatabaseSync(databaseFilePath);
+
+  try {
+    holder.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;");
+
+    const blocked = invoke(getInstanceArguments);
+
+    assert.ifError(blocked.error);
+
+    const result = JSON.parse(blocked.stdout);
+
+    assert.equal(result.error.code, "STORAGE_UNAVAILABLE");
+    assert.equal(result.error.retryable, true);
+    assert.equal(result.error.outcome, "noEffect");
+    assert.equal(blocked.status, 3);
+
+    holder.exec("ROLLBACK");
+  } finally {
+    holder.close();
+  }
+
+  const after = invoke(getInstanceArguments);
+
+  assert.equal(after.status, 0, after.stdout);
+  assert.deepEqual(JSON.parse(after.stdout).data, JSON.parse(before.stdout).data);
 });
 
 test.test("inline, stdin, and explicit absolute-file inputs share parsing", (context) => {
@@ -162,5 +210,5 @@ function invoke(arguments_, input) {
 
   delete environment.AGENT_SCHEDULES_INSTANCE;
 
-  return childProcess.spawnSync(process.execPath, [cliFilePath, ...arguments_], { input, encoding: "utf8", env: environment });
+  return childProcess.spawnSync(process.execPath, [cliFilePath, ...arguments_], { input, encoding: "utf8", env: environment, timeout: 10_000 });
 }

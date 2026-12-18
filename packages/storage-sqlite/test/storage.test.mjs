@@ -60,6 +60,18 @@ test.test("SQLite format and identity checks preserve rejected database and exis
   assert.deepEqual(await readDatabaseSnapshot(unrelatedFilePath, unrelatedBefore), unrelatedBefore);
 });
 
+test.test("SQLITE_BUSY_RECOVERY during read-only inspection is retryable without a format verdict", async (context) => {
+  const fixture = await createFixture();
+
+  await fixture.store.close();
+
+  context.mock.method(sqlite.DatabaseSync.prototype, "prepare", () => {
+    throw Object.assign(new Error("Injected WAL recovery"), { code: "ERR_SQLITE_ERROR", errcode: 261 });
+  }, { times: 1 });
+
+  await assert.rejects(openSqliteStore(fixture), { code: "STORAGE_UNAVAILABLE", retryable: true, outcome: "noEffect" });
+});
+
 test.test("exclusive initialization cannot overwrite existing storage", async () => {
   const fixture = await createFixture();
 
