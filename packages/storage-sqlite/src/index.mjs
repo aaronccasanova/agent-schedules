@@ -5,6 +5,8 @@ import * as sqlite from "node:sqlite";
 
 export const storageFormat = "agent-schedules/sqlite-4";
 
+const sqliteBusy = 5;
+const busyTimeoutMs = 100;
 const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
   "receipts", "retired", "dispositions",
@@ -15,9 +17,11 @@ const unresolvedStates = ["waiting", "inFlight", "retrying", "blocked", "held"];
 export async function openSqliteStore(options) {
   if (!fs.existsSync(options.databaseFilePath)) throw createError("INSTANCE_NOT_FOUND", "Instance database does not exist.");
 
-  const inspection = new sqlite.DatabaseSync(options.databaseFilePath, { readOnly: true });
+  let inspection;
 
   try {
+    inspection = new sqlite.DatabaseSync(options.databaseFilePath, { readOnly: true, timeout: busyTimeoutMs });
+
     const format = inspection.prepare("SELECT value FROM metadata WHERE key = 'format'").get();
 
     if (format?.value !== storageFormat) throw createError("FORMAT_UNSUPPORTED", "Unsupported stored format.");
@@ -27,11 +31,16 @@ export async function openSqliteStore(options) {
     if (options.instanceId && instance.instanceId !== options.instanceId) throw createError("INSTANCE_MISMATCH", "Manifest and database identities differ.");
     if (options.historyId && instance.historyId !== options.historyId) throw createError("INSTANCE_MISMATCH", "Manifest and database histories differ.");
   } catch (error) {
-    if (error.code?.startsWith("INSTANCE_") || error.code === "FORMAT_UNSUPPORTED") throw error;
+    // The low byte identifies SQLITE_BUSY even for extended results such as SQLITE_BUSY_RECOVERY.
+    if (error.code === "ERR_SQLITE_ERROR" && (error.errcode & 0xff) === sqliteBusy) {
+      throw createError("STORAGE_UNAVAILABLE", "SQLite is busy during instance inspection.", true);
+    }
+
+    if (!inspection || error.code?.startsWith("INSTANCE_") || error.code === "FORMAT_UNSUPPORTED") throw error;
 
     throw createError("FORMAT_UNSUPPORTED", "Database is not a supported Agent Schedules instance.");
   } finally {
-    inspection.close();
+    inspection?.close();
   }
 
   const database = new sqlite.DatabaseSync(options.databaseFilePath);
@@ -452,7 +461,7 @@ function transact(database, options, name, callback) {
 }
 
 function configureDatabase(database) {
-  database.exec("PRAGMA busy_timeout=100; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+  database.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;`);
 }
 
 function readSingleton(database, collection) {
