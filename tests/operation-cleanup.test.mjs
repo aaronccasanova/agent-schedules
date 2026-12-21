@@ -27,10 +27,10 @@ test.test("bounded step preserves its startup failure when owned-store cleanup a
   assert.equal(result.error.code, "DEADLINE_EXCEEDED");
   assert.equal(result.error.message, "Initial counter read expired.");
   assert.equal(result.error.retryable, true);
-  assert.equal(result.error.outcome, "unknown");
-  assert.equal(result.error.details.startupPhase, "initialization");
-  assert.equal(result.error.details.acquisitionOutcome, "committed");
-  assert.equal(result.error.details.expectedOwnerEpoch, "1");
+  assert.equal(result.error.outcome, "noEffect");
+  assert.equal(result.error.details.startupPhase, "acquisition");
+  assert.equal(result.error.details.acquisitionOutcome, "notCommitted");
+  assert.equal(result.error.details.expectedOwnerEpoch, null);
   assert.equal(result.error.details.statusOperation, "getEngineStatus");
   assert.equal(result.error.details.marker, "primary");
   assert.equal(result.error.details.cleanupOperation, undefined);
@@ -38,9 +38,9 @@ test.test("bounded step preserves its startup failure when owned-store cleanup a
 
   const status = await fixture.scheduler.execute("getEngineStatus", {}, fixture.context);
 
-  assert.equal(status.data.status, "running");
-  assert.equal(status.data.ownerId, result.error.details.expectedOwnerId);
-  assert.equal(status.data.ownerEpoch, "1");
+  assert.equal(status.data.status, "stopped");
+  assert.equal(status.data.ownerId, null);
+  assert.equal(status.data.ownerEpoch, "0");
 });
 
 test.test("owned cleanup preserves a pre-existing failed bounded envelope exactly", async (context) => {
@@ -182,13 +182,13 @@ test.test("bounded operations never close a caller-supplied store on success or 
   const success = await fixture.scheduler.execute("getInstance", {}, storeContext);
 
   assert.equal(success.ok, true);
-  storeContext.getUpperPosition = async () => { throw new Error("Injected counter read failure"); };
+  storeContext.acquireLease = async () => { throw new Error("Injected acquisition failure"); };
 
   const failure = await fixture.scheduler.execute("stepEngine", {}, storeContext);
 
   assert.equal(failure.error.outcome, "unknown");
   assert.equal(closeAttempts, 0);
-  assert.equal((await store.getLease()).ownerEpoch, "1");
+  assert.equal((await store.getLease()).ownerEpoch, "0");
 });
 
 test.test("owned cleanup still runs if building the primary error envelope throws", async (context) => {
@@ -295,44 +295,72 @@ process.stdout.write = function (...arguments_) {
   assert.equal(missingResult.error.outcome, "noEffect");
 });
 
-test.test("CLI bounded step preserves committed startup evidence through a second cleanup failure", async (context) => {
+test.test("CLI step preserves an ambiguous acquisition through a second cleanup failure", async (context) => {
   const fixture = await createFixture(context);
-  const preloadFilePath = path.join(fixture.temporaryDirPath, "fail-read-and-close.mjs");
+  const preloadFilePath = path.join(fixture.temporaryDirPath, "fail-commit-and-close.mjs");
+  const markerFilePath = path.join(fixture.temporaryDirPath, "cleanup-failed");
+  const clockFilePath = path.join(fixture.temporaryDirPath, "clock.mjs");
+  const instance = await fixture.scheduler.execute("getInstance", {}, fixture.context);
 
-  fs.writeFileSync(preloadFilePath, `import * as sqlite from "node:sqlite";
-const prepare = sqlite.DatabaseSync.prototype.prepare;
+  // Both processes use the fixture clock so the competing start cannot outlive the lease.
+  fs.writeFileSync(clockFilePath, `Date.now = () => ${Date.parse(instance.observedAt)};\n`);
+
+  fs.writeFileSync(preloadFilePath, `import * as fs from "node:fs";
+import * as sqlite from "node:sqlite";
+
+const executeSql = sqlite.DatabaseSync.prototype.exec;
 const close = sqlite.DatabaseSync.prototype.close;
-let readFailed = false;
-sqlite.DatabaseSync.prototype.prepare = function (statement, ...options) {
-  if (statement === "SELECT body FROM counters WHERE id=1") {
-    readFailed = true;
-    throw new Error("Injected private counter read failure");
-  }
-  return prepare.call(this, statement, ...options);
+let committedDatabase;
+
+sqlite.DatabaseSync.prototype.exec = function (statement, ...options) {
+  const result = executeSql.call(this, statement, ...options);
+
+  if (statement !== "COMMIT") return result;
+
+  committedDatabase = this;
+  throw Object.assign(new Error("Injected private commit failure"), { code: "ERR_SQLITE_ERROR" });
 };
+
 sqlite.DatabaseSync.prototype.close = function (...arguments_) {
   close.call(this, ...arguments_);
-  if (readFailed) throw new Error("Injected private cleanup failure");
+
+  if (this !== committedDatabase) return;
+
+  fs.writeFileSync(${JSON.stringify(markerFilePath)}, "closed");
+  throw new Error("Injected private cleanup failure");
 };
 `);
 
-  const invocation = childProcess.spawnSync(process.execPath, ["--import", preloadFilePath, cliFilePath, "engine", "step", "--instance", fixture.context.instanceManifestFilePath], { encoding: "utf8", timeout: 3000 });
+  const stepArguments = ["--import", clockFilePath, cliFilePath, "engine", "step", "--instance", fixture.context.instanceManifestFilePath];
+  const invocation = childProcess.spawnSync(process.execPath, ["--import", preloadFilePath, ...stepArguments], { encoding: "utf8", timeout: 3000 });
   const result = JSON.parse(invocation.stdout);
 
   assert.equal(invocation.status, 5, invocation.stderr);
-  assert.equal(invocation.stdout.trim().split("\n").length, 1);
+  assert.equal(fs.readFileSync(markerFilePath, "utf8"), "closed");
   assert.equal(result.operation, "stepEngine");
-  assert.equal(result.error.code, "INTERNAL_ERROR");
+  assert.equal(result.error.code, "STORAGE_UNAVAILABLE");
   assert.equal(result.error.outcome, "unknown");
-  assert.equal(result.error.details.startupPhase, "initialization");
-  assert.equal(result.error.details.acquisitionOutcome, "committed");
-  assert.equal(result.error.details.expectedOwnerEpoch, "1");
-  assert.doesNotMatch(result.error.message, /private/);
+  assert.equal(result.error.details.startupPhase, "acquisition");
+  assert.equal(result.error.details.acquisitionOutcome, "unknown");
+  assert.equal(result.error.details.expectedOwnerEpoch, null);
+  assert.equal(result.error.details.statusOperation, "getEngineStatus");
+  assert.equal(result.error.details.cleanupOperation, undefined);
+  assert.doesNotMatch(invocation.stdout, /private/);
 
   const status = await fixture.scheduler.execute("getEngineStatus", {}, fixture.context);
 
   assert.equal(status.data.status, "running");
   assert.equal(status.data.ownerId, result.error.details.expectedOwnerId);
+  assert.equal(status.data.ownerEpoch, "1");
+
+  const restart = childProcess.spawnSync(process.execPath, stepArguments, { encoding: "utf8", timeout: 3000 });
+  const restartResult = JSON.parse(restart.stdout);
+
+  assert.equal(restart.status, 3, restart.stderr);
+  assert.equal(restartResult.error.code, "ENGINE_BUSY");
+  assert.equal(restartResult.error.outcome, "noEffect");
+  assert.equal(restartResult.error.details.startupPhase, "acquisition");
+  assert.equal(restartResult.error.details.acquisitionOutcome, "notCommitted");
 });
 
 async function createFixture(context, schedulerOptions = {}) {

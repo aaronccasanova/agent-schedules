@@ -301,7 +301,7 @@ test.test("targeted scans preserve numeric decimal order beyond safe integers", 
 
   assert.deepEqual([...firstPage, ...secondPage, ...thirdPage].map((schedule) => schedule.position), ["1", "2", "10", "9007199254740992", "9007199254740993"]);
   assert.equal((await fixture.store.getDueSchedules({now, limit: 2})).length, 2);
-  assert.equal((await fixture.store.getBacklog(now)).count, 5);
+  assert.equal((await fixture.store.getEngineMetrics(now)).unevaluatedScheduleCount, 5);
 });
 
 
