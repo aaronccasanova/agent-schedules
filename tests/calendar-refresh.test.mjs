@@ -78,11 +78,16 @@ test.test("calendar cache refresh after reopen makes an earlier occurrence due b
   assert.equal(refreshedSchedule.evaluation.completedThrough, null);
   assert.equal(refreshedSchedule.evaluation.cutoffAt, schedule.evaluation.cutoffAt);
   assert.equal(refreshedSchedule.evaluation.backlogSince, seven);
+
+  const lease = await fixture.store.getLease();
+
+  assert.equal(lease.lastReconciliationAt, seven);
+  assert.equal(lease.lastReconciliationOwnerEpoch, owner.ownerEpoch);
   assert.equal(refreshedSchedule.controlRevision, schedule.controlRevision);
   assert.equal(refreshedSchedule.definitionGeneration, schedule.definitionGeneration);
   assert.deepEqual(await fixture.store.getCounters(), counters);
   assert.equal((await fixture.store.getDueSchedules({ now: seven }))[0].scheduleId, "daily");
-  assert.equal(await fixture.store.getNextEvaluationAt(), seven);
+  assert.equal((await fixture.store.getEngineMetrics(seven)).nextEvaluationAt, seven);
 
   const evaluation = await evaluateSchedule(fixture.store, refreshedSchedule, await fixture.store.getInstance(), owner, fixture.runtime, seven);
   const deliveries = await fixture.store.getScheduleDeliveries("daily");
@@ -255,6 +260,7 @@ test.test("refresh rejects stale owners and cannot overwrite a replaced interval
 
   assert.equal(conflict.conflict, true);
   assert.equal(skipped.skipped, true);
+  assert.equal((await fixture.store.getLease()).lastReconciliationOwnerEpoch, null);
   assert.equal((await fixture.store.getRecord("schedules", "daily")).definitionGeneration, "2");
 });
 

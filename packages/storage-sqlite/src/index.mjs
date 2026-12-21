@@ -117,7 +117,7 @@ export async function createSqliteStore(options) {
     database.prepare("INSERT INTO metadata VALUES ('format', ?)").run(storageFormat);
     database.prepare("INSERT INTO instance VALUES (1, ?, ?)").run(JSON.stringify(options.instance), crypto.randomUUID());
     database.prepare("INSERT INTO counters VALUES (1, ?, ?)").run(JSON.stringify({ receipts: options.initialReceipt ? "1" : "0" }), crypto.randomUUID());
-    database.prepare("INSERT INTO lease VALUES (1, ?)").run(JSON.stringify({ ownerId: null, ownerEpoch: "0", leaseExpiresAt: null, lastHeartbeatAt: null, lastReconciliationAt: null, lastSchedulePosition: "0" }));
+    database.prepare("INSERT INTO lease VALUES (1, ?)").run(JSON.stringify({ ownerId: null, ownerEpoch: "0", leaseExpiresAt: null, lastHeartbeatAt: null, lastReconciliationAt: null, lastReconciliationOwnerEpoch: null, lastSchedulePosition: "0" }));
 
     if (options.initialReceipt) writeRecord(database, "receipts", options.initialReceipt.requestId, options.initialReceipt);
 
@@ -173,7 +173,7 @@ function createStore(database, options) {
           ORDER BY length(position) DESC,position DESC LIMIT 1`).get(collection, scheduleId)?.position ?? "0";
       }
 
-      return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
+      return readUpperPosition(database, collection);
     },
     async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId } = {}) {
       assertCollection(collection);
@@ -275,23 +275,27 @@ function createStore(database, options) {
 
       return database.prepare(`SELECT count(*) AS count FROM records WHERE ${clauses.join(" AND ")}`).get(...parameters).count;
     },
-    async getBacklog(now) {
-      return database.prepare("SELECT count(*) AS count,min(due_at) AS oldest FROM records WHERE collection='schedules' AND state='enabled' AND due_at<=?").get(now);
-    },
-    async getNextEvaluationAt() {
-      return database.prepare("SELECT min(due_at) AS dueAt FROM records WHERE collection='schedules' AND state='enabled'").get().dueAt;
-    },
-    async acquireLease({ ownerId, now, leaseMs = 10000 }) {
+    async getEngineMetrics(now) { return readEngineMetrics(database, now); },
+    async acquireLease({ ownerId, now, leaseMs = 10000, includeMetrics = true }) {
       return transact(database, options, "acquireLease", () => {
         const lease = readLease(database);
 
         if (lease.ownerId && lease.leaseExpiresAt > now) throw createError("ENGINE_BUSY", "Another engine owns the instance.", true);
 
-        const nextLease = { ...lease, ownerId, ownerEpoch: (BigInt(lease.ownerEpoch) + 1n).toString(), lastHeartbeatAt: now, leaseExpiresAt: addTime(now, leaseMs) };
+        const ownerEpoch = (BigInt(lease.ownerEpoch) + 1n).toString();
+        const nextLease = {
+          ...lease, ownerId, ownerEpoch, reconciliationTrackingEpoch: ownerEpoch,
+          lastHeartbeatAt: now, leaseExpiresAt: addTime(now, leaseMs),
+        };
 
         writeLease(database, nextLease);
 
-        return nextLease;
+        return {
+          ...nextLease,
+          instanceId: readSingleton(database, "instance").instanceId,
+          refreshUpperPosition: readUpperPosition(database, "schedules"),
+          metrics: includeMetrics ? readEngineMetrics(database, now) : null,
+        };
       });
     },
     async renewLease(owner, now) {
@@ -368,7 +372,7 @@ function commitPlan(database, options, family, plan) {
       const attempt = plan.changes.attempts[0];
       const delivery = readRecord(database, "deliveries", attempt.deliveryId);
       const schedule = readRecord(database, "schedules", delivery.scheduleId);
-      const activeCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1").get().count;
+      const activeCount = countActiveAttempts(database);
       const scheduleActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND schedule_id=?").get(schedule.scheduleId).count;
       const deliveryActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND delivery_id=?").get(delivery.deliveryId).count;
       const recentDispatchCount = database.prepare("SELECT count(*) AS count FROM dispatches WHERE admitted_at > ?").get(addTime(plan.now, -1000)).count;
@@ -412,7 +416,7 @@ function commitPlan(database, options, family, plan) {
       const lease = readLease(database);
 
       writeLease(database, {
-        ...lease, lastReconciliationAt: plan.now,
+        ...lease, lastReconciliationAt: plan.now, lastReconciliationOwnerEpoch: lease.ownerEpoch,
         lastSchedulePosition: plan.reconciliation.lastSchedulePosition ?? lease.lastSchedulePosition,
         lastCalendarRefreshPosition: plan.reconciliation.lastCalendarRefreshPosition ?? lease.lastCalendarRefreshPosition ?? "0",
       });
@@ -448,13 +452,13 @@ function transact(database, options, name, callback) {
       try { database.exec("ROLLBACK"); rolledBack = true; } catch {}
     }
 
-    if (error.code?.startsWith("SQLITE") || error.code === "ERR_SQLITE_ERROR") {
-      const outcome = !began || (!committing && rolledBack) ? "noEffect" : "unknown";
+    const outcome = !began || (!committing && rolledBack) ? "noEffect" : "unknown";
 
+    if (error.code?.startsWith("SQLITE") || error.code === "ERR_SQLITE_ERROR") {
       throw createError("STORAGE_UNAVAILABLE", "SQLite operation failed. Inspect mutation status before retrying.", true, outcome);
     }
 
-    if (committed) error.outcome = "unknown";
+    if (outcome === "unknown") error.outcome = "unknown";
 
     throw error;
   }
@@ -511,8 +515,28 @@ function getRecordId(collection, record) {
   return record[`${collection.slice(0, -1)}Id`] ?? record.requestId;
 }
 
+function readUpperPosition(database, collection) {
+  return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
+}
+
+function readEngineMetrics(database, now) {
+  const backlog = database.prepare("SELECT count(*) AS count,min(due_at) AS oldest FROM records WHERE collection='schedules' AND state='enabled' AND due_at<=?").get(now);
+
+  return {
+    activeAttemptCount: countActiveAttempts(database),
+    unresolvedDeliveryCount: countUnresolved(database),
+    unevaluatedScheduleCount: backlog.count, oldestUnevaluatedAt: backlog.oldest,
+    nextEvaluationAt: database.prepare("SELECT min(due_at) AS dueAt FROM records WHERE collection='schedules' AND state='enabled'").get().dueAt,
+  };
+}
+
 function readLease(database) {
-  return JSON.parse(database.prepare("SELECT body FROM lease WHERE id=1").get().body);
+  const lease = JSON.parse(database.prepare("SELECT body FROM lease WHERE id=1").get().body);
+
+  // Older writers can carry the previous epoch forward while replacing its timestamp.
+  if (lease.reconciliationTrackingEpoch !== lease.ownerEpoch) lease.lastReconciliationOwnerEpoch = null;
+
+  return lease;
 }
 
 function writeLease(database, lease) {
@@ -533,6 +557,10 @@ function assertOwner(database, owner, now, operation) {
   };
 
   throw error;
+}
+
+function countActiveAttempts(database) {
+  return database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1").get().count;
 }
 
 function countUnresolved(database, scheduleId) {

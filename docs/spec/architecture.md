@@ -48,7 +48,7 @@ The driver MUST provide isolation sufficient for the following atomic boundaries
 2. Evaluation advancement commits with every resulting delivery, skipped disposition, and resumable reduction checkpoint. A crash cannot advance past an obligation that was never stored.
 3. Delivery admission commits with its frozen envelope and attempt record before external invocation. Admission checks current ownership, schedule state and revision, expiry, retry eligibility, and capacity.
 4. Attempt settlement checks the attempt ID, delivery identity, owner epoch, and applicable state. A stale result cannot revive canceled work or change a replacement delivery.
-5. Lease acquisition or takeover commits with an increased epoch. Renewal and release condition on the current owner's identity and epoch.
+5. Lease acquisition or takeover commits with an increased epoch. Capture the instance identity and upper schedule position in that transaction. Foreground runs also capture the initial status counts and evaluation times there. Only expose the observation after commit. Renewal and release condition on the current owner's identity and epoch.
 
 SQLite is the first driver. Use indexed due-time and eligibility queries, short write transactions, bounded busy handling, and documented journal/durability settings. A transaction receipt must mean the configured storage durability boundary was reached. Exact-schedule delivery and attempt history queries must apply the schedule scope before their candidate limit and use an index that also supplies creation-position ordering. The initial upper-position lookup uses that same scope. Increasing unrelated history must not require scanning it inside one call or across additional pages. Other filters retain their bounded candidate semantics. Another driver conforms only after passing the same crash and concurrency scenarios. Append-only storage alone does not establish conformance.
 
@@ -61,6 +61,8 @@ Every engine mutation carries the owner epoch. An engine that loses or cannot co
 When a transaction rejects an ownership check, preserve the compared lease fields and check time in that transaction's error. A later read may observe release or a new epoch. Report the first failure through engine completion, including failures during asynchronous invocation checks and settlement. Keep conditional release and recovery unchanged.
 
 Immediately before invocation, recheck ownership, attempt identity, current schedule state, cancellation, and expiry. Abort invocation when this check fails. The check cannot be atomic with an external effect: cancellation or takeover can still race after it succeeds. Adapter contracts and diagnostics must preserve that limitation.
+
+Commit the reconciliation timestamp and its writer's epoch with the evaluation or calendar refresh cursor. Preserve the timestamp and report unknown attribution if an intervening writer did not track epochs.
 
 Reconcile on startup, after relevant committed changes, and periodically. Timers and file notifications reduce latency. Durable evaluation positions, delivery state, and retry times determine recovery. A process cannot execute while the machine sleeps. On return, it evaluates elapsed time under the schedule's explicit catch-up and expiry policies.
 

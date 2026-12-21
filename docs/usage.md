@@ -43,6 +43,10 @@ agent-schedules engine run --instance /absolute/state/instance.json
 
 Foreground run emits a start envelope and a completion envelope. SIGINT/SIGTERM requests bounded shutdown. `engine step` admits at most its `maxAttempts` input, with a bounded call budget. `engine status` and `schedule inspect` expose ownership, evaluation, pending work, and delivery evidence. A stored schedule alone doesn't prove the engine is running.
 
+The start envelope identifies the lease that this run acquired. If output was delayed, check `engine status` for the current owner. A crash can leave an active lease even if no start envelope appeared.
+
+Compare `lastReconciliationOwnerEpoch` with `ownerEpoch` to see whether that owner has committed a schedule evaluation or calendar refresh. A null value means the writer is unknown or no checkpoint exists. A healthy idle engine can retain an earlier owner's timestamp. Don't restart it based on that mismatch alone. Check delivery and attempt records for evidence of execution.
+
 ## Receipts and retries
 
 Every mutation requires a request ID. Reuse that exact ID and input after a lost response. A saved receipt is resolved before current revisions or state, so replay returns the original result with `replayed:true`. Read current state separately. Reusing the same ID for different intent fails.

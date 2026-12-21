@@ -58,17 +58,18 @@ export function observeAction(action) {
 }
 
 export async function observeEngine(store, now) {
-  const lease = await store.getLease();
-  const backlog = await store.getBacklog(now);
+  return buildEngineStatus(await store.getLease(), await store.getEngineMetrics(now), now);
+}
 
+export function buildEngineStatus(lease, metrics, now) {
   return {
     status: !lease.ownerId ? "stopped" : lease.leaseExpiresAt <= now ? "leaseExpired" : "running",
     ownerId: lease.ownerId, ownerEpoch: lease.ownerEpoch, leaseExpiresAt: lease.leaseExpiresAt,
     lastHeartbeatAt: lease.lastHeartbeatAt, lastReconciliationAt: lease.lastReconciliationAt,
-    activeAttemptCount: await store.countRecords("attempts", { active: true }),
-    unresolvedDeliveryCount: await store.countRecords("deliveries", { states: unresolvedStates }),
-    unevaluatedScheduleCount: backlog.count, oldestUnevaluatedAt: backlog.oldest,
-    nextEvaluationAt: await store.getNextEvaluationAt(), observedAt: now,
+    lastReconciliationOwnerEpoch: lease.lastReconciliationOwnerEpoch,
+    activeAttemptCount: metrics.activeAttemptCount, unresolvedDeliveryCount: metrics.unresolvedDeliveryCount,
+    unevaluatedScheduleCount: metrics.unevaluatedScheduleCount, oldestUnevaluatedAt: metrics.oldestUnevaluatedAt,
+    nextEvaluationAt: metrics.nextEvaluationAt, observedAt: now,
   };
 }
 

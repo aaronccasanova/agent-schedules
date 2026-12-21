@@ -169,7 +169,13 @@ const attemptSchema = createObjectSchema({
   attemptId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), ownerEpoch: createReferenceSchema('Decimal'), admittedAt: createReferenceSchema('Instant'), startedAt: nullableInstantSchema, deadlineAt: createReferenceSchema('Instant'), settledAt: nullableInstantSchema,
   outcome: createNullableSchema({enum: ['accepted', 'retryableFailure', 'blocked', 'permanentRejection', 'uncertain', 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
 });
-const engineStatusSchema = createObjectSchema({status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'), leaseExpiresAt: nullableInstantSchema, lastHeartbeatAt: nullableInstantSchema, lastReconciliationAt: nullableInstantSchema, activeAttemptCount: integerSchema, unresolvedDeliveryCount: integerSchema, unevaluatedScheduleCount: integerSchema, oldestUnevaluatedAt: nullableInstantSchema, nextEvaluationAt: nullableInstantSchema, observedAt: createReferenceSchema('Instant')});
+const engineStatusSchema = createObjectSchema({
+  status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'),
+  leaseExpiresAt: nullableInstantSchema, lastHeartbeatAt: nullableInstantSchema, lastReconciliationAt: nullableInstantSchema,
+  lastReconciliationOwnerEpoch: createNullableSchema(createReferenceSchema('Decimal')),
+  activeAttemptCount: integerSchema, unresolvedDeliveryCount: integerSchema, unevaluatedScheduleCount: integerSchema,
+  oldestUnevaluatedAt: nullableInstantSchema, nextEvaluationAt: nullableInstantSchema, observedAt: createReferenceSchema('Instant'),
+});
 const canceledScheduleSchema = createObjectSchema({scheduleId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), controlRevision: createReferenceSchema('Decimal'), definitionGeneration: createReferenceSchema('Decimal'), state: {const: 'canceled'}, canceledAt: createReferenceSchema('Instant'), retired: {const: true}});
 const scheduleObservationSchema = {oneOf: [createReferenceSchema('Schedule'), createReferenceSchema('CanceledScheduleTombstone')]};
 const scheduleSummaryObservationSchema = {oneOf: [createReferenceSchema('ScheduleSummary'), createReferenceSchema('CanceledScheduleTombstone')]};

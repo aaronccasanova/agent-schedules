@@ -1,28 +1,24 @@
 import { addChange, addExpectation, addTime, addUncertainAttempts, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
-import { observeEngine } from "./observations.mjs";
+import { buildEngineStatus, observeEngine } from "./observations.mjs";
 import { resourceSchemas } from "./schema.mjs";
 import { validateResource } from "./validation.mjs";
 
 export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
-  let owner = { ownerId: createId(), ownerEpoch: null };
-  let startupPhase = "acquisition";
+  const ownerId = createId();
+  let owner;
   let heartbeatAt;
-  let refreshUpperPosition;
-  let started;
 
   try {
-    owner = await store.acquireLease({ ownerId: owner.ownerId, now: getNow(runtime.clock) });
-    startupPhase = "initialization";
     heartbeatAt = runtime.clock.monotonicNow();
-    refreshUpperPosition = await store.getUpperPosition("schedules");
-    startupPhase = "observation";
-    started = buildResult("getEngineStatus", {}, (await store.getInstance()).instanceId, getNow(runtime.clock), await observeEngine(store, getNow(runtime.clock)));
+    owner = await store.acquireLease({ ownerId, now: getNow(runtime.clock), includeMetrics: !step });
   } catch (error) {
-    throw createEngineFailure(error, owner, startupPhase);
+    throw createEngineFailure(error, { ownerId, ownerEpoch: null }, "acquisition");
   }
 
+  const { instanceId, lastHeartbeatAt, refreshUpperPosition, metrics } = owner;
+  const started = step ? null : buildResult("getEngineStatus", {}, instanceId, lastHeartbeatAt, buildEngineStatus(owner, metrics, lastHeartbeatAt));
   const active = new Map();
   const uncertainAttemptIds = new Set();
   let failure = null;
@@ -224,7 +220,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         addUncertainAttempts(failure.details, [...uncertainAttemptIds]);
       }
 
-      return buildResult(operation, {}, started.instanceId, now, null, failure);
+      return buildResult(operation, {}, instanceId, now, null, failure);
     }
 
     const instance = await store.getInstance();
