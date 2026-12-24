@@ -12,13 +12,13 @@ Run `node scripts/measure-idle.mjs` in an isolated checkout. For the baseline, c
 
 Each sample reports process CPU time divided by elapsed time as a percentage of one core. The three consecutive ten-second samples follow a two-second warmup. Setup and history creation occur before sampling. The comparison uses Node 26.15.0 and SQLite 3.54.1 on macOS arm64 (Apple M1 Max).
 
-| Retained deliveries and attempts, each | Before, `8fcf133` |
-| ---: | --- |
-| 0 | 5.946%, 6.053%, 5.593% |
-| 1,000 | 22.316%, 22.333%, 19.974% |
-| 5,000 | 26.299%, 27.066%, 26.960% |
+| Retained deliveries and attempts, each | Before, `8fcf133` | After, `aedf538` |
+| ---: | --- | --- |
+| 0 | 5.946%, 6.053%, 5.593% | 0.088%, 0.056%, 0.706% |
+| 1,000 | 22.316%, 22.333%, 19.974% | 0.142%, 0.273%, 0.262% |
+| 5,000 | 26.299%, 27.066%, 26.960% | 0.393%, 0.376%, 0.265% |
 
-This measures idle process cost. Current unresolved work, dispatch throughput, and host load can change the result. The command stub exercises scheduling without starting child processes during history creation.
+The issue reported an M3 Pro. Both columns here use the same M1 Max. The median at 5,000 pairs fell from 26.960% to 0.376% of one core. This measures idle process cost. Current unresolved work, dispatch throughput, and host load can change the result. The command stub exercises scheduling without starting child processes during history creation.
 
 ## SQLite plans
 
