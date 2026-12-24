@@ -216,6 +216,34 @@ test.test("a held delivery and its unattempted buffer stay on their original bin
   assert.equal((await fixture.call("getSchedule", { scheduleId: "brief" })).action.actionRevision, "1");
 });
 
+test.test("full replacement cancels the blocked delivery and buffer that prevent rebind", async (context) => {
+  const fixture = await createFixture(context, { invoke: () => ({ outcome: "blocked", effect: "none" }) });
+  const schedule = await fixture.createSchedule(hourly);
+
+  for (const dueAt of [firstDueAt, secondDueAt]) {
+    fixture.now = dueAt;
+    await fixture.call("stepEngine", {});
+  }
+
+  const prior = (await fixture.call("listDeliveries", {})).items;
+
+  assert.deepEqual(prior.map((delivery) => delivery.state), ["blocked", "waiting"]);
+  assert.deepEqual((await fixture.preview(rebind)).conflicts, ["unresolvedDelivery"]);
+
+  const updated = await fixture.apply("replace", {
+    kind: "update", scheduleId: schedule.scheduleId, expectedControlRevision: schedule.controlRevision,
+    definition: { ...schedule.definition, action: replacement },
+  });
+  const history = (await fixture.call("listDeliveries", {})).items;
+
+  assert.equal(updated.nextNominalAt, "2026-12-23T11:00:00.000Z");
+  assert.equal(updated.action.actionRevision, replacement.actionRevision);
+  assert.deepEqual(history.map((delivery) => delivery.deliveryId), prior.map((delivery) => delivery.deliveryId));
+  assert.deepEqual(history.map((delivery) => delivery.state), ["canceled", "canceled"]);
+  assert.equal((await fixture.call("stepEngine", {})).attemptsStarted, 0);
+  assert.equal(fixture.effects.length, 1);
+});
+
 test.test("admission blocks rebind even after a full update cancels the active delivery", async (context) => {
   const fixture = await createFixture(context, {
     async invoke() {

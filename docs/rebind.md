@@ -32,9 +32,11 @@ The first five nominal selections in `occurrences` start after the stored `compl
 | Conflict | Next step |
 | --- | --- |
 | `partialEvaluation` | Let the engine finish the current range. Address capacity blockers first. |
-| `unresolvedDelivery` | Drain or resolve outstanding deliveries, including held work and unattempted buffers. |
+| `unresolvedDelivery` | Repair and retry blocked work on its original binding if possible. If the action can never succeed, use a full `update` only if you intend to cancel all unresolved work and start a new evaluation. |
 | `activeAttempt` | Wait for settlement, deadline, or recovery, even if the delivery is already terminal. |
 | `manualRetryLoss` | Review all affected failures and decide whether to retry them on the old binding or relinquish that option. |
+
+Before a full `update`, inspect outstanding deliveries and reconcile any possible effects with the receiver. Replacement cancels blocked and held deliveries and unattempted buffers without transferring them to the new action. It also ends manual retry for the old generation. An invocation already in progress can still take effect. Recurring schedules resume with occurrences strictly after the update. Replacing a one-time schedule with a past instant can send a new reminder.
 
 ## Review failures
 
