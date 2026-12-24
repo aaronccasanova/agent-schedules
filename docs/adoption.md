@@ -17,6 +17,8 @@ node packages/storage-sqlite/dist/adopt.mjs /absolute/old/instance.json /absolut
 
 The tool uses SQLite backup, including committed WAL frames. It checks source identity, lease, schema markers, and integrity, adds the new indexes on the copy, and converts only historical attempt outcome fields, including retained late results. It preserves action revisions, absolute deadlines, pending work, tokens, mutation receipts and tombstones, history, and cursor identity. A copied in-flight attempt follows normal uncertain recovery. A read-only SQLite inspection may create coordination sidecars.
 
+If the command fails, read the reason on stderr. A live lease requires stopping the source engine and waiting for release or expiry. If the destination exists, choose a new directory and leave its contents intact. If identity or integrity checks fail, verify the source and backup before trying again.
+
 Only a completed conversion publishes the new manifest. If interrupted, keep the source stopped, inspect the destination, and use a new directory for another attempt. Never point an engine at a partial copy. The tool refuses an occupied destination and never changes the old manifest or database. A quiet-source check cannot prevent a writer from starting later. The operator must keep the old instance offline.
 
 ## Reproduce the comparison

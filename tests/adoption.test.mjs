@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
@@ -68,6 +69,46 @@ for (const [problem, damage] of [
     assert.deepEqual(fs.readFileSync(source.databaseFilePath), original);
   });
 }
+
+test.test("Adoption CLI distinguishes refusals without exposing paths or source contents", async (context) => {
+  const source = await createPreviousSource(context, `
+    UPDATE lease SET body=json_set(body,'$.ownerId','running','$.leaseExpiresAt','9999-01-01T00:00:00Z')
+  `);
+  const destinationDirPath = source.destinationDirPath + "-private-path";
+  const original = fs.readFileSync(source.databaseFilePath);
+
+  checkRefusal(/Stop the source engine and wait for release or lease expiry/);
+  assert.equal(fs.existsSync(destinationDirPath), false);
+  assert.deepEqual(fs.readFileSync(source.databaseFilePath), original);
+
+  const database = new sqlite.DatabaseSync(source.databaseFilePath);
+
+  try {
+    database.exec("UPDATE lease SET body=json_set(body,'$.ownerId',NULL,'$.leaseExpiresAt',NULL)");
+  } finally {
+    database.close();
+  }
+
+  fs.mkdirSync(destinationDirPath);
+  checkRefusal(/destination already exists/i);
+  assert.deepEqual(fs.readdirSync(destinationDirPath), []);
+
+  fs.writeFileSync(source.manifestFilePath, "private-content is not JSON");
+  checkRefusal(/invalid JSON/i);
+
+  function checkRefusal(reason) {
+    const result = childProcess.spawnSync(process.execPath, [
+      path.resolve(import.meta.dirname, "../packages/storage-sqlite/src/adopt.mjs"), source.manifestFilePath, destinationDirPath,
+    ], { encoding: "utf8" });
+
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, reason);
+    assert.match(result.stderr, /Inspect any partial copy/);
+    assert.doesNotMatch(result.stderr, /private-path|private-content|at adoptSqlite/);
+    assert.ok(!result.stderr.includes(path.dirname(source.manifestFilePath)));
+  }
+});
 
 test.test("Adoption converts both late outcomes and preserves opaque evidence and exact receipts", async (context) => {
   const source = await createPreviousSource(context);
