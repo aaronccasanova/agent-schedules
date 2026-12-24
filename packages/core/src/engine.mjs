@@ -3,7 +3,7 @@ import { addChange, addExpectation, addTime, addUncertainAttempts, buildResult, 
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { buildEngineStatus, observeEngine } from "./observations.mjs";
-import { resourceSchemas } from "./schema.mjs";
+import { attemptOutcomes, resourceSchemas } from "./schema.mjs";
 import { validateResource } from "./validation.mjs";
 
 // Keep a hard process bound even across successive bounded steps using a broken registration.
@@ -438,7 +438,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         invokingAdapter = true;
         evidence = await runtime.adapter(admission.action.config, admission.envelope, {
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
-          attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
+          attemptTimeoutMs: Math.min(admission.delivery.policies.retry.attemptTimeoutMs, deadlineAt - invocation.admittedMonotonicAt),
+          admittedMonotonicAt: invocation.admittedMonotonicAt,
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
           onTransmission() { invocation.transmissionStarted = true; },
           async checkInvocation() {
@@ -456,7 +457,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         });
         invokingAdapter = false;
         if (released || failure) return;
-        if (!resourceSchemas.Attempt.properties.outcome.anyOf[0].enum.includes(evidence.outcome)) {
+        if (!attemptOutcomes.includes(evidence.outcome)) {
           evidence = { outcome: "uncertain", effect: "possible", code: "INVALID_ACTION_OUTCOME" };
         }
         runtime.fault?.("invocation:afterEffect");

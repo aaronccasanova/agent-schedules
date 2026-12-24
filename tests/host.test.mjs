@@ -214,7 +214,7 @@ for (const boundary of ["candidate page", "action lookup", "handler check", "com
     assert.equal(result.data.attemptsStarted, 1);
     assert.equal(attempts[0].effect, "none");
     assert.equal(attempts[0].startedAt, null);
-    assert.equal(attempts[0].outcome, "canceledBeforeInvocation");
+    assert.equal(attempts[0].outcome, boundary === "HTTP check" ? "temporaryFailure" : "canceledBeforeInvocation");
   });
 }
 
@@ -228,7 +228,11 @@ test.test("A step deadline during credential lookup preserves proof that no requ
   await fixture.createAction("web", { ...endpoint, replaySafety: { mode: "unproven" } });
   await fixture.createSchedule("reminder", "web");
   const result = await fixture.scheduler.execute("stepEngine", {}, { ...fixture.context, deadlineMs: 100 }, {
-    credentialProviders: { key() { elapsed = 100; return provider.promise; } },
+    credentialProviders: { key({ deadlineMs }) {
+      assert.equal(deadlineMs, 100);
+      elapsed = 100;
+      return provider.promise;
+    } },
   });
 
   provider.resolve("fixture-token");
@@ -272,6 +276,78 @@ test.test("A step deadline after HTTP transmission keeps a lost reply uncertain 
   assert.equal(attempt.outcome, "uncertain");
   assert.equal(attempt.effect, "possible");
   assert.equal((await fixture.call("listDeliveries")).items[0].state, "held");
+});
+
+test.test("A handler sees the remaining step time without changing the durable attempt deadline", async (context) => {
+  const clock = { now: Date.now, monotonicNow: () => 0 };
+  const fixture = await createDeliveryFixture(context, { clock });
+  let remaining;
+
+  await fixture.createAction("slow", handler);
+  await fixture.createSchedule("once", "slow");
+  const step = await fixture.scheduler.execute("stepEngine", {}, { ...fixture.context, deadlineMs: 100 }, {
+    handlers: { save(envelope, { deadlineMs }) {
+      remaining = deadlineMs;
+      return accept(envelope);
+    } },
+  });
+  const [attempt] = (await fixture.call("listAttempts")).items;
+
+  assert.equal(step.data.attemptsSettled, 1);
+  assert.equal(remaining, 100);
+  assert.equal(Date.parse(attempt.deadlineAt) - Date.parse(attempt.admittedAt), 30000);
+  assert.equal(attempt.outcome, "accepted");
+});
+
+test.test("Abandoned calls stay bounded across steps and yield to a healthy registration", async (context) => {
+  let elapsed = 0;
+  const fixture = await createDeliveryFixture(context, {
+    clock: { now: Date.now, monotonicNow: () => elapsed }, settings: { maxActiveAttempts: 1 },
+  });
+  const abandoned = [];
+  const options = { handlers: {
+    save(envelope, { signal }) {
+      if (abandoned.length === 8) return accept(envelope);
+
+      const pending = Promise.withResolvers();
+
+      abandoned.push({ pending, signal, envelope });
+      elapsed += 100;
+      return pending.promise;
+    },
+    other: accept,
+  } };
+
+  await fixture.createAction("slow", handler);
+  await fixture.createAction("healthy", { ...handler, name: "other" });
+
+  for (let index = 0; index < 9; index += 1) {
+    await fixture.createSchedule("slow-" + index, "slow", { policies: { retry: { attemptTimeoutMs: 100 } } });
+  }
+
+  await fixture.createSchedule("healthy", "healthy");
+  for (let index = 0; index < 8; index += 1) {
+    const step = await fixture.call("stepEngine", {}, options);
+
+    assert.equal(step.attemptsSettled, 1);
+    assert.equal(abandoned.length, index + 1);
+    assert.ok(abandoned[index].signal.aborted);
+  }
+
+  await fixture.call("stepEngine", {}, options);
+  const waiting = (await fixture.call("listDeliveries", { scheduleId: "slow-8" })).items[0];
+  const healthy = (await fixture.call("listDeliveries", { scheduleId: "healthy" })).items[0];
+
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.attemptCount, "0");
+  assert.equal(healthy.state, "accepted");
+  assert.equal((await fixture.call("stepEngine", {}, options)).attemptsStarted, 0);
+
+  for (const { pending, envelope } of abandoned) pending.resolve(accept(envelope));
+  await timers.setImmediate();
+  assert.equal((await fixture.call("stepEngine", {}, options)).attemptsSettled, 1);
+  assert.equal((await fixture.call("getDelivery", { deliveryId: waiting.deliveryId })).state, "accepted");
+  assert.equal((await fixture.call("listDeliveries", { states: ["held"] })).items.length, 8);
 });
 
 test.test("A blocking handler cannot settle past the elapsed guard, even with a fixed wall clock", async (context) => {

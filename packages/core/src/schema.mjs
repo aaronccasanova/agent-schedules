@@ -50,6 +50,7 @@ const scheduleStates = ['enabled', 'paused', 'canceled'];
 const acceptanceBoundaries = ['commandCompleted', 'endpointAccepted', 'durablePublication', 'durableInput'];
 const receiverBoundaries = acceptanceBoundaries.filter((boundary) => boundary !== 'commandCompleted');
 const actionOutcomes = ['accepted', 'temporaryFailure', 'busy', 'blocked', 'permanentRejection', 'uncertain'];
+export const attemptOutcomes = Object.freeze([...actionOutcomes, 'canceledBeforeInvocation']);
 const errorCodes = ['INVALID_INPUT', 'LIMIT_EXCEEDED', 'INSTANCE_REQUIRED', 'INSTANCE_NOT_FOUND', 'INSTANCE_MISMATCH', 'FORMAT_UNSUPPORTED', 'STORAGE_UNSUPPORTED', 'CAPABILITY_UNSUPPORTED', 'NOT_FOUND', 'ALREADY_EXISTS', 'SCHEDULE_CANCELED', 'REVISION_CONFLICT', 'REQUEST_CONFLICT', 'REQUEST_RETIRED', 'HISTORY_RETIRED', 'CURSOR_INVALID', 'ACTION_BLOCKED', 'DELIVERY_STATE_CONFLICT', 'DELIVERY_EXPIRED', 'RETRY_BUDGET_EXHAUSTED', 'UNSAFE_RETRY', 'CAPACITY_EXCEEDED', 'STORAGE_UNAVAILABLE', 'ENGINE_BUSY', 'DEADLINE_EXCEEDED', 'INTERNAL_ERROR'];
 const inspectionReasons = ['ready', 'paused', 'canceled', 'exhausted', 'waitingForTime', 'engineUnavailable', 'instanceCapacity', 'scheduleCapacity', 'overlap', 'retryBackoff', 'configurationBlocked', 'uncertainHeld', 'expired', 'acceptedAtBoundary'];
 const integerSchema = {type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER};
@@ -223,7 +224,7 @@ const envelopeProperties = {
 };
 const attemptSchema = createObjectSchema({
   attemptId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), ownerEpoch: createReferenceSchema('Decimal'), admittedAt: createReferenceSchema('Instant'), startedAt: nullableInstantSchema, deadlineAt: createReferenceSchema('Instant'), settledAt: nullableInstantSchema,
-  outcome: createNullableSchema({enum: [...actionOutcomes, 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
+  outcome: createNullableSchema({enum: attemptOutcomes}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
 });
 const engineStatusSchema = createObjectSchema({
   status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'),
