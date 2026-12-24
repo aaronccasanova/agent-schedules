@@ -20,6 +20,7 @@ const operationExamples = {
   pauseSchedule: scheduleControl, resumeSchedule: scheduleControl, cancelSchedule: scheduleControl,
   getSchedule: {scheduleId: 'schedule-1'}, listSchedules: {}, previewSchedule: {definition}, inspectSchedule: {scheduleId: 'schedule-1'},
   getDelivery: {deliveryId: 'delivery-1'}, listDeliveries: {}, retryDelivery: {requestId: 'request-1', deliveryId: 'delivery-1', expectedDeliveryRevision: '1'},
+  signalDeliveryReady: {requestId: 'request-1', deliveryId: 'delivery-1', attemptId: 'attempt-1'},
   getAttempt: {attemptId: 'attempt-1'}, listAttempts: {}, getMutationStatus: {requestId: 'request-1'}, getEngineStatus: {},
   stepEngine: {}, runEngine: {}, validateDefinitions: {document}, applyDefinitions: {requestId: 'request-1', document},
   pruneHistory: {requestId: 'request-1', before: '2026-12-15T00:00:00Z'},

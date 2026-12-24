@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 
 import { addTime, createError, deliveryStates, stripInternal, unresolvedStates } from "./common.mjs";
 import { getCoverageSelections } from "./coverage.mjs";
+import { getReplaySafetyDeadline } from "./lifecycle.mjs";
 import { compareSelections, getNextSelection } from "./recurrence.mjs";
 
 const scheduleSummaryFields = ["scheduleId", "position", "controlRevision", "definitionGeneration", "state", "exhausted", "metadata", "createdAt", "updatedAt", "effectiveAt", "action", "nextNominalAt", "pendingDeliveryCount", "retired"];
@@ -43,6 +44,8 @@ export function observeDelivery(delivery) {
 
   // The pinned action observation contains semantics, never credential values.
   delete observation.action.config;
+  observation.readyAttemptId ??= null;
+  observation.replaySafetyDeadlineAt = getReplaySafetyDeadline(delivery);
 
   return observation;
 }
@@ -52,7 +55,7 @@ export function summarizeAction(action) { return selectFields(action, actionSumm
 export function observeAction(action) {
   return {
     ...summarizeAction(action),
-    config: { ...action.config, environment: Object.fromEntries(Object.keys(action.config.environment).map((name) => [name, "[REDACTED]"])) },
+    config: action.config.kind !== "command" ? action.config : { ...action.config, environment: Object.fromEntries(Object.keys(action.config.environment).map((name) => [name, "[REDACTED]"])) },
     credentialsRedacted: true,
   };
 }
@@ -67,6 +70,7 @@ export function buildEngineStatus(lease, metrics, now) {
     ownerId: lease.ownerId, ownerEpoch: lease.ownerEpoch, leaseExpiresAt: lease.leaseExpiresAt,
     lastHeartbeatAt: lease.lastHeartbeatAt, lastReconciliationAt: lease.lastReconciliationAt,
     lastReconciliationOwnerEpoch: lease.lastReconciliationOwnerEpoch,
+    skippedBindings: lease.skippedBindings ?? [], skippedBindingCount: lease.skippedBindingCount ?? 0,
     activeAttemptCount: metrics.activeAttemptCount, unresolvedDeliveryCount: metrics.unresolvedDeliveryCount,
     unevaluatedScheduleCount: metrics.unevaluatedScheduleCount, oldestUnevaluatedAt: metrics.oldestUnevaluatedAt,
     nextEvaluationAt: metrics.nextEvaluationAt, observedAt: now,
@@ -82,14 +86,20 @@ export async function readPage(store, operation, input, instance, now) {
   delete selection.cursor;
 
   const cursor = input.cursor ? decodeCursor(input.cursor, instance, operation) : {
-    historyId: instance.historyId, operation, selection,
-    upperPosition: await store.getUpperPosition(collection, { scheduleId: selection.scheduleId }),
-    afterPosition: "0",
+    historyId: instance.historyId, operation, selection, afterPosition: "0",
   };
+  const scope = { scheduleId: cursor.selection.scheduleId };
+  const states = cursor.selection.states;
+
+  if (collection === "deliveries" && states?.length && states.every((state) => unresolvedStates.includes(state))) {
+    scope.unresolvedStates = states;
+  }
+
+  cursor.upperPosition ??= await store.getUpperPosition(collection, scope);
 
   const candidates = await store.scanRecords(collection, {
     afterPosition: cursor.afterPosition, upperPosition: cursor.upperPosition, limit,
-    scheduleId: cursor.selection.scheduleId,
+    ...scope,
   });
   const items = [];
   let afterPosition = cursor.afterPosition;
@@ -129,7 +139,7 @@ export async function readPage(store, operation, input, instance, now) {
 export async function inspectSchedule(store, input, schedule, now, runtime = {}) {
   const observation = await observeSchedule(store, schedule);
   const engine = await observeEngine(store, now);
-  const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 100000 });
+  const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 1 });
   const oldestUnresolvedDelivery = deliveries.find((delivery) => unresolvedStates.includes(delivery.state));
   const lastAttempt = await store.getLastAttempt(schedule.scheduleId);
   let reason = "ready";
@@ -139,7 +149,7 @@ export async function inspectSchedule(store, input, schedule, now, runtime = {})
   else if (oldestUnresolvedDelivery?.state === "blocked") reason = "configurationBlocked";
   else if (schedule.evaluation?.blockReason) reason = schedule.evaluation.blockReason;
   else if (engine.status !== "running") reason = "engineUnavailable";
-  else if (oldestUnresolvedDelivery?.state === "retrying") reason = "retryBackoff";
+  else if (oldestUnresolvedDelivery?.state === "retrying" && !oldestUnresolvedDelivery.readyAttemptId && oldestUnresolvedDelivery.nextAttemptAt > now) reason = "retryBackoff";
   else if (oldestUnresolvedDelivery?.state === "inFlight") reason = "overlap";
   else if (schedule.exhausted && !oldestUnresolvedDelivery) reason = observation.deliveryCounts.accepted ? "acceptedAtBoundary" : observation.deliveryCounts.expired ? "expired" : "exhausted";
   else if (schedule.evaluation?.nextNominalAt > now) reason = "waitingForTime";

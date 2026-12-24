@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
 
-export const storageFormat = "agent-schedules/sqlite-4";
+export const storageFormat = "agent-schedules/sqlite-5";
 
 const sqliteBusy = 5;
 const busyTimeoutMs = 100;
@@ -11,7 +11,7 @@ const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
   "receipts", "retired", "dispositions",
 ]);
-const unresolvedStates = ["waiting", "inFlight", "retrying", "blocked", "held"];
+const liveDeliveryFilter = "collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held')";
 
 /** Inspect through SQLite read-only mode before writable open. DB/WAL data stays unchanged; SQLite may create coordination sidecars. */
 export async function openSqliteStore(options) {
@@ -114,6 +114,8 @@ export async function createSqliteStore(options) {
       CREATE INDEX dispatches_time ON dispatches(admitted_at);
     `);
 
+    createLiveIndexes(database);
+    createRebindIndexes(database);
     database.prepare("INSERT INTO metadata VALUES ('format', ?)").run(storageFormat);
     database.prepare("INSERT INTO instance VALUES (1, ?, ?)").run(JSON.stringify(options.instance), crypto.randomUUID());
     database.prepare("INSERT INTO counters VALUES (1, ?, ?)").run(JSON.stringify({ receipts: options.initialReceipt ? "1" : "0" }), crypto.randomUUID());
@@ -143,8 +145,35 @@ export async function createSqliteStore(options) {
   }
 }
 
+export function createLiveIndexes(database) {
+  database.exec(`
+    CREATE INDEX attempts_active_position ON records(collection,length(position),position)
+      WHERE collection='attempts' AND active=1;
+    CREATE INDEX deliveries_live_position ON records(collection,length(position),position)
+      WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_live_state ON records(collection,state,length(position),position)
+      WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_schedule_queue ON records(schedule_id,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
+      WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_queue ON records(collection,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
+      WHERE collection='deliveries' AND state IN ('waiting','retrying');
+  `);
+}
+
+// Keep both inspection and the transaction guard independent of unrelated
+// history. Nonexpiring failures sort after all supported UTC instants.
+export function createRebindIndexes(database) {
+  database.exec(`
+    CREATE INDEX failed_delivery_retry ON records(
+      schedule_id, json_extract(body,'$.definitionGeneration'),
+      coalesce(json_extract(body,'$.expiresAt'),'~'), id, json_extract(body,'$.deliveryRevision')
+    ) WHERE collection='deliveries' AND state='failed' AND coalesce(json_extract(body,'$._retiring'),0)=0;
+  `);
+}
+
 function createStore(database, options) {
   let closed = false;
+  const changeListeners = new Set();
 
   const store = {
     driver: "sqlite",
@@ -156,6 +185,35 @@ function createStore(database, options) {
       closed = true;
       database.close();
     },
+    watchChanges(wake) {
+      const notify = () => {
+        try { wake(); } catch {}
+      };
+
+      changeListeners.add(notify);
+
+      // A WAL write can be observed before COMMIT becomes visible. Watch a
+      // distinct post-commit hint instead. No scheduler state lives in it.
+      const changeFilePath = `${options.databaseFilePath}.change`;
+      let watcher;
+
+      try {
+        if (!fs.existsSync(changeFilePath)) fs.closeSync(fs.openSync(changeFilePath, "wx", 0o600));
+        const status = fs.lstatSync(changeFilePath);
+
+        if (status.isFile() && status.nlink === 1 && status.size === 0) {
+          watcher = fs.watch(changeFilePath, notify);
+          watcher.on("error", () => watcher.close());
+        }
+      } catch {
+        // A missing or unusable hint only costs latency until reconciliation.
+      }
+
+      return () => {
+        changeListeners.delete(notify);
+        watcher?.close();
+      };
+    },
     async getInstance() { return readSingleton(database, "instance"); },
     async getCounters() { return readSingleton(database, "counters"); },
     async getLease() { return readLease(database); },
@@ -165,8 +223,10 @@ function createStore(database, options) {
       return readRecord(database, collection, id);
     },
     async getReceipt(requestId) { return readRecord(database, "receipts", requestId); },
-    async getUpperPosition(collection, { scheduleId } = {}) {
+    async getUpperPosition(collection, { scheduleId, unresolvedStates } = {}) {
       assertCollection(collection);
+
+      if (unresolvedStates) return readLiveDeliveries(database, { scheduleId, unresolvedStates })[0]?.position ?? "0";
 
       if (scheduleId !== undefined) {
         return database.prepare(`SELECT position FROM records WHERE collection=? AND schedule_id=?
@@ -175,8 +235,12 @@ function createStore(database, options) {
 
       return readUpperPosition(database, collection);
     },
-    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId } = {}) {
+    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId, unresolvedStates } = {}) {
       assertCollection(collection);
+
+      if (unresolvedStates) {
+        return readLiveDeliveries(database, { scheduleId, unresolvedStates, afterPosition, upperPosition, limit }).map(parseRecord);
+      }
 
       const upper = upperPosition ?? "9".repeat(100);
       const scheduleClause = scheduleId === undefined ? "" : "AND schedule_id = ?";
@@ -190,13 +254,21 @@ function createStore(database, options) {
     async getScheduleDeliveries(scheduleId, { unresolvedOnly = false, limit = 1000 } = {}) {
       const stateClause = unresolvedOnly ? `AND state IN ('waiting','inFlight','retrying','blocked','held')` : "";
 
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND schedule_id=? ${stateClause}
+      const queueIndex = unresolvedOnly ? "INDEXED BY deliveries_schedule_queue" : "";
+
+      return database.prepare(`SELECT body,token FROM records ${queueIndex} WHERE collection='deliveries' AND schedule_id=? ${stateClause}
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(scheduleId, limit).map(parseRecord);
     },
     async getCoverageDeliveries(scheduleId, nominalAt) {
       return database.prepare(`SELECT body,token FROM records INDEXED BY coverage_bounds WHERE collection IN ('deliveries','retired') AND schedule_id=?
         AND json_extract(body,'$._coverage.maximumAt')>=? AND json_extract(body,'$._coverage.minimumAt')<=?
         LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+    },
+    async getRebindState(scope) {
+      return readRebindState(database, scope);
+    },
+    async getExpiredFailures(scope) {
+      return readFailureRevisions(database, scope, true);
     },
     async getRetentionCandidates(collection, { before, now, limit }) {
       const predicates = {
@@ -234,7 +306,7 @@ function createStore(database, options) {
       return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND delivery_id=? ORDER BY length(position),position LIMIT ?").all(deliveryId, limit).map(parseRecord);
     },
     async getActiveAttempts() {
-      return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
+      return database.prepare("SELECT body,token FROM records INDEXED BY attempts_active_position WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
     },
     async getCalendarSchedules({ afterPosition = "0", upperPosition, limit = 100 }) {
       return database.prepare(`SELECT body,token FROM records INDEXED BY calendar_refresh
@@ -242,6 +314,10 @@ function createStore(database, options) {
         AND (length(position)>length(?) OR (length(position)=length(?) AND position>?))
         AND (length(position)<length(?) OR (length(position)=length(?) AND position<=?))
         ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, upperPosition, upperPosition, upperPosition, limit).map(parseRecord);
+    },
+    async getNextEvaluationAt(now) {
+      return database.prepare(`SELECT min(due_at) AS dueAt FROM records
+        WHERE collection='schedules' AND state='enabled' AND due_at>?`).get(now).dueAt;
     },
     async getDueSchedules({ now, afterPosition = "0", limit = 100 }) {
       const select = (position) => database.prepare(`SELECT body,token FROM records WHERE collection='schedules' AND state='enabled' AND due_at <= ?
@@ -253,14 +329,15 @@ function createStore(database, options) {
       return schedules.length ? schedules : select("0");
     },
     async getEligibleDeliveries({ now, afterQueuePosition = "0", limit = 100 }) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','retrying')
+      return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_queue WHERE collection='deliveries' AND state IN ('waiting','retrying')
         AND (due_at IS NULL OR due_at<=?)
         AND (length(json_extract(body,'$.queuePosition'))>length(?) OR (length(json_extract(body,'$.queuePosition'))=length(?) AND json_extract(body,'$.queuePosition')>?))
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(now, afterQueuePosition, afterQueuePosition, afterQueuePosition, limit).map(parseRecord);
     },
     async getRecoveryDeliveries({ afterPosition = "0", limit = 100 }) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held')
-        AND (length(position)>length(?) OR (length(position)=length(?) AND position>?)) ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, limit).map(parseRecord);
+      return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_live_position WHERE ${liveDeliveryFilter}
+        AND length(position)>=length(?) AND (length(position),position)>(length(?),?)
+        ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, limit).map(parseRecord);
     },
     async countRecords(collection, { scheduleId, deliveryId, states, active } = {}) {
       assertCollection(collection);
@@ -276,7 +353,7 @@ function createStore(database, options) {
       return database.prepare(`SELECT count(*) AS count FROM records WHERE ${clauses.join(" AND ")}`).get(...parameters).count;
     },
     async getEngineMetrics(now) { return readEngineMetrics(database, now); },
-    async acquireLease({ ownerId, now, leaseMs = 10000, includeMetrics = true }) {
+    async acquireLease({ ownerId, now, leaseMs = 10000, includeMetrics = true, capabilities }) {
       return transact(database, options, "acquireLease", () => {
         const lease = readLease(database);
 
@@ -288,6 +365,7 @@ function createStore(database, options) {
           lastHeartbeatAt: now, leaseExpiresAt: addTime(now, leaseMs),
         };
 
+        Object.assign(nextLease, readBindingReport(database, nextLease, capabilities));
         writeLease(database, nextLease);
 
         return {
@@ -296,6 +374,16 @@ function createStore(database, options) {
           refreshUpperPosition: readUpperPosition(database, "schedules"),
           metrics: includeMetrics ? readEngineMetrics(database, now) : null,
         };
+      });
+    },
+    async refreshBindings(owner, now, capabilities) {
+      return transact(database, options, "refreshBindings", () => {
+        const lease = assertOwner(database, owner, now, "refreshBindings");
+        const report = readBindingReport(database, owner, capabilities);
+
+        writeLease(database, { ...lease, ...report });
+
+        return report;
       });
     },
     async renewLease(owner, now) {
@@ -338,7 +426,17 @@ function createStore(database, options) {
         return true;
       });
     },
-    async commitManagement(plan) { return commitPlan(database, options, "management", plan); },
+    async commitManagement(plan) {
+      const commit = commitPlan(database, options, "management", plan);
+
+      if (commit.committed) {
+        for (const notify of changeListeners) notify();
+
+        signalChange(options.databaseFilePath);
+      }
+
+      return commit;
+    },
     async commitEvaluation(plan) { return commitPlan(database, options, "evaluation", plan); },
     async admitAttempt(plan) { return commitPlan(database, options, "admission", plan); },
     async settleAttempt(plan) { return commitPlan(database, options, "settlement", plan); },
@@ -347,6 +445,27 @@ function createStore(database, options) {
   };
 
   return store;
+}
+
+function signalChange(databaseFilePath) {
+  let descriptor;
+
+  try {
+    descriptor = fs.openSync(`${databaseFilePath}.change`, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const status = fs.fstatSync(descriptor);
+
+    if (!status.isFile() || status.nlink !== 1 || status.size !== 0) return;
+
+    const now = new Date();
+
+    fs.futimesSync(descriptor, now, now);
+  } catch {
+    // The hint may be absent. Notification cannot change a committed result.
+  } finally {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+  }
 }
 
 function commitPlan(database, options, family, plan) {
@@ -367,6 +486,14 @@ function commitPlan(database, options, family, plan) {
       if ((current?._token ?? null) !== expectation.token) return { committed: false, conflict: true };
     }
 
+    // The schedule token above fences evaluation progress, even when control
+    // revision stays unchanged. Delivery and attempt changes need their own check.
+    for (const guard of plan.rebindGuards ?? []) {
+      const current = readRebindState(database, guard.scope);
+
+      if (JSON.stringify(current) !== JSON.stringify(guard.observed)) return { committed: false, conflict: true };
+    }
+
     if (family === "admission") {
       const instance = readSingleton(database, "instance");
       const attempt = plan.changes.attempts[0];
@@ -375,12 +502,21 @@ function commitPlan(database, options, family, plan) {
       const activeCount = countActiveAttempts(database);
       const scheduleActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND schedule_id=?").get(schedule.scheduleId).count;
       const deliveryActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND delivery_id=?").get(delivery.deliveryId).count;
-      const recentDispatchCount = database.prepare("SELECT count(*) AS count FROM dispatches WHERE admitted_at > ?").get(addTime(plan.now, -1000)).count;
+      const limitingDispatch = database.prepare(`SELECT admitted_at FROM dispatches WHERE admitted_at>?
+        ORDER BY admitted_at DESC LIMIT 1 OFFSET ?`).get(addTime(plan.now, -1000), instance.settings.dispatchesPerSecond - 1);
 
       if (deliveryActiveCount) return { committed: false, conflict: true };
-      if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries || recentDispatchCount >= instance.settings.dispatchesPerSecond) return { committed: false, capacity: true };
+      if (limitingDispatch) return { committed: false, capacity: true, nextDispatchAt: addTime(limitingDispatch.admitted_at, 1000) };
+      if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries) return { committed: false, capacity: true };
       if (schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration || !["waiting", "retrying"].includes(delivery.state)) return { committed: false, conflict: true };
-      if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) return { committed: false, conflict: true };
+      if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) {
+        if (!hasReadinessGrant(delivery)) return { committed: false, conflict: true };
+
+        const refusal = readRecord(database, "attempts", delivery.readyAttemptId);
+
+        if (!refusal?.settledAt || refusal.deliveryId !== delivery.deliveryId || refusal.outcome !== "busy"
+          || refusal.effect !== "none" || refusal.staleResult) return { committed: false, conflict: true };
+      }
       if (delivery.expiresAt && delivery.expiresAt <= plan.now) return { committed: false, conflict: true };
       if (delivery.retryDeadlineAt && delivery.retryDeadlineAt <= plan.now) return { committed: false, conflict: true };
 
@@ -411,6 +547,20 @@ function commitPlan(database, options, family, plan) {
     }
 
     if (plan.receipt) writeRecord(database, "receipts", plan.receipt.requestId, plan.receipt);
+
+    // Only changes to a pinned schedule or to outstanding work can change a host's requirements.
+    if (plan.exhaustionChanged || (family === "management" && plan.changes?.schedules?.length)
+      || plan.changes?.deliveries?.some((delivery) => {
+        if (!delivery.terminalAt && !delivery._manualReady) return false;
+
+        const exhausted = database.prepare("SELECT 1 FROM records WHERE collection='schedules' AND id=? AND state='enabled' AND due_at IS NULL").get(delivery.scheduleId);
+
+        return exhausted && (delivery._manualReady || !countUnresolved(database, delivery.scheduleId));
+      })) {
+      const lease = readLease(database);
+
+      if (lease.ownerId && !lease.bindingsDirty) writeLease(database, { ...lease, bindingsDirty: true });
+    }
 
     if (plan.reconciliation) {
       const lease = readLease(database);
@@ -492,10 +642,15 @@ function serializeRecord(record) {
   return JSON.stringify(stored);
 }
 
+function hasReadinessGrant(delivery) {
+  return delivery.state === "retrying" && delivery.readyAttemptId && delivery.readyAttemptId === delivery.lastAttemptId;
+}
+
 function writeRecord(database, collection, id, record) {
   const dueAt = collection === "schedules" ? record._canceledAt ?? record.evaluation?.nextNominalAt
     : collection === "attempts" ? record.deadlineAt
     : collection === "receipts" ? record.retainUntil
+    : collection === "deliveries" && hasReadinessGrant(record) ? null
     : record.terminalAt ?? record.nextAttemptAt;
 
   database.prepare(`INSERT INTO records(collection,id,position,schedule_id,delivery_id,state,due_at,active,body,token) VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -515,8 +670,73 @@ function getRecordId(collection, record) {
   return record[`${collection.slice(0, -1)}Id`] ?? record.requestId;
 }
 
+// Each state has its own ordered index range. UNION ALL lets SQLite merge the
+// ranges in numeric creation order and stop at the shared limit without sorting.
+function readLiveDeliveries(database, { scheduleId, unresolvedStates, afterPosition, upperPosition, limit }) {
+  const scoped = scheduleId !== undefined;
+  const index = scoped ? "deliveries_schedule" : "deliveries_live_state";
+  const upperLookup = afterPosition === undefined;
+  const columns = upperLookup ? "" : ",body,token";
+  const direction = upperLookup ? "DESC" : "ASC";
+  const parameters = [];
+  const queries = [...new Set(unresolvedStates)].map((state) => {
+    parameters.push(state);
+    if (scoped) parameters.push(scheduleId);
+    if (!upperLookup) parameters.push(afterPosition, afterPosition, afterPosition, upperPosition, upperPosition);
+
+    return `SELECT length(position) AS digits,position${columns} FROM records INDEXED BY ${index}
+      WHERE state=? AND ${liveDeliveryFilter} ${scoped ? "AND schedule_id=?" : ""}
+      ${upperLookup ? "" : `AND length(position)>=length(?) AND (length(position),position)>(length(?),?)
+        AND (length(position),position)<=(length(?),?)`}`;
+  });
+
+  return database.prepare(`${queries.join(" UNION ALL ")} ORDER BY digits ${direction},position ${direction} LIMIT ?`)
+    .all(...parameters, upperLookup ? 1 : limit);
+}
+
 function readUpperPosition(database, collection) {
   return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
+}
+
+function readBindingReport(database, owner, capabilities) {
+  const skippedBindings = [];
+  const digest = crypto.createHash("sha256");
+  let skippedBindingCount = 0;
+
+  // Query immutable pinned revisions, never action heads. No payloads or credentials leave SQLite.
+  const requirements = database.prepare(`
+    SELECT DISTINCT json_extract(actions.body,'$.actionId') AS actionId,
+      json_extract(actions.body,'$.actionRevision') AS actionRevision,
+      json_extract(actions.body,'$.config.name') AS handler,
+      json_extract(actions.body,'$.config.credentialRef') AS credentialRef
+    FROM records AS schedules
+    JOIN records AS actions ON actions.collection='actions'
+      AND actions.id=json_extract(schedules.body,'$.action.actionId') || '@' || json_extract(schedules.body,'$.action.actionRevision')
+    WHERE schedules.collection='schedules' AND schedules.state='enabled'
+      AND (json_extract(schedules.body,'$.exhausted') IS NOT 1 OR EXISTS (
+        SELECT 1 FROM records AS deliveries WHERE deliveries.collection='deliveries'
+          AND deliveries.schedule_id=schedules.id AND deliveries.state IN ('waiting','inFlight','retrying','blocked','held')
+      ))
+      AND json_extract(actions.body,'$.config.kind') IN ('handler','http')
+    ORDER BY actionId,actionRevision`);
+
+  for (const requirement of requirements.iterate()) {
+    const reason = requirement.handler && !capabilities?.handlers.has(requirement.handler) ? "missingHandler"
+      : requirement.credentialRef && !capabilities?.credentialProviders.has(requirement.credentialRef) ? "missingCredentialProvider" : null;
+
+    if (!reason) continue;
+
+    const binding = {
+      ownerId: owner.ownerId, ownerEpoch: owner.ownerEpoch,
+      actionId: requirement.actionId, actionRevision: requirement.actionRevision, reason,
+    };
+
+    digest.update(JSON.stringify(binding));
+    skippedBindingCount += 1;
+    if (skippedBindings.length < 16) skippedBindings.push(binding);
+  }
+
+  return { skippedBindings, skippedBindingCount, bindingDigest: digest.digest("hex"), bindingsDirty: false };
 }
 
 function readEngineMetrics(database, now) {
@@ -557,6 +777,27 @@ function assertOwner(database, owner, now, operation) {
   };
 
   throw error;
+}
+
+function readRebindState(database, scope) {
+  const activeAttempt = database.prepare(`SELECT 1 FROM records INDEXED BY attempts_active
+    WHERE collection='attempts' AND active=1 AND schedule_id=? LIMIT 1`).get(scope.scheduleId);
+
+  return {
+    hasActiveAttempt: Boolean(activeAttempt),
+    hasUnresolvedDelivery: countUnresolved(database, scope.scheduleId) > 0,
+    affectedFailures: readFailureRevisions(database, scope, false),
+  };
+}
+
+function readFailureRevisions(database, scope, expired) {
+  return database.prepare(`SELECT id AS deliveryId, json_extract(body,'$.deliveryRevision') AS deliveryRevision
+    FROM records INDEXED BY failed_delivery_retry
+    WHERE collection='deliveries' AND state='failed' AND coalesce(json_extract(body,'$._retiring'),0)=0
+      AND schedule_id=? AND json_extract(body,'$.definitionGeneration')=?
+      AND coalesce(json_extract(body,'$.expiresAt'),'~') ${expired ? "<=" : ">"} ?
+    ORDER BY coalesce(json_extract(body,'$.expiresAt'),'~'),id LIMIT ?`)
+    .all(scope.scheduleId, scope.definitionGeneration, scope.now, scope.limit).map((failure) => ({ ...failure }));
 }
 
 function countActiveAttempts(database) {

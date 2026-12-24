@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@agent-schedules/adapter-command": "workspace:*",
+    "@agent-schedules/adapter-http": "workspace:*",
     "@agent-schedules/storage-sqlite": "workspace:*"
   }
 }

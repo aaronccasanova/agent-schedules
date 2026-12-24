@@ -1,18 +1,28 @@
+import { getMissingBinding, snapshotRegistrations } from "./actions.mjs";
 import { addChange, addExpectation, addTime, addUncertainAttempts, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
 import { buildEngineStatus, observeEngine } from "./observations.mjs";
-import { resourceSchemas } from "./schema.mjs";
+import { attemptOutcomes, resourceSchemas } from "./schema.mjs";
 import { validateResource } from "./validation.mjs";
+
+// Keep a hard process bound even across successive bounded steps using a broken registration.
+const pendingCalls = new Set();
+const abandonedByFunction = new WeakMap();
 
 export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
   const ownerId = createId();
+  const registrations = runtime.registrations ?? snapshotRegistrations();
+  const capabilities = {
+    handlers: new Set(Object.keys(registrations.handlers)),
+    credentialProviders: new Set(Object.keys(registrations.credentialProviders)),
+  };
   let owner;
   let heartbeatAt;
 
   try {
     heartbeatAt = runtime.clock.monotonicNow();
-    owner = await store.acquireLease({ ownerId, now: getNow(runtime.clock), includeMetrics: !step });
+    owner = await store.acquireLease({ ownerId, now: getNow(runtime.clock), includeMetrics: !step, capabilities });
   } catch (error) {
     throw createEngineFailure(error, { ownerId, ownerEpoch: null }, "acquisition");
   }
@@ -21,12 +31,19 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   const started = step ? null : buildResult("getEngineStatus", {}, instanceId, lastHeartbeatAt, buildEngineStatus(owner, metrics, lastHeartbeatAt));
   const active = new Map();
   const uncertainAttemptIds = new Set();
+  let bindingDigest = owner.bindingDigest;
+  let released = false;
   let failure = null;
   let stopRequested = false;
   let attemptsStarted = 0;
   let attemptsSettled = 0;
   let stoppedReason = "stopped";
   let recoveryPosition = "0";
+  let deliveryWakeAt = Infinity;
+  let dispatchWakeAt = Infinity;
+  const blockedScheduleIds = new Set();
+  let wakePending = false;
+  let waitController;
   let dispatchPosition = owner.lastDeliveryPosition ?? "0";
   let dispatchWrapped = dispatchPosition === "0";
   const dispatchStartingPosition = dispatchPosition;
@@ -46,6 +63,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       if (!stopRequested) {
         stopRequested = true;
         stopDeadline = runtime.clock.monotonicNow() + 5000;
+        wake();
       }
 
       return completion;
@@ -72,8 +90,42 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     return result;
   }
 
-  async function runLoop() {
+  // Latch changes during reads as well as during the timer. A wake grants
+  // no admission rights. Every pass rechecks durable eligibility.
+  function wake() {
+    wakePending = true;
+    waitController?.abort();
+  }
+
+  function hasStepDeadlineElapsed() {
+    return step && runtime.clock.monotonicNow() >= deadlineAt;
+  }
+
+  async function waitForWork(milliseconds) {
+    if (wakePending || milliseconds <= 0) {
+      wakePending = false;
+      await runtime.wait(0);
+      return;
+    }
+
+    waitController = new AbortController();
+
     try {
+      await runtime.wait(Math.ceil(milliseconds), waitController.signal);
+    } catch (error) {
+      if (error.name !== "AbortError" || !waitController.signal.aborted) throw error;
+    } finally {
+      waitController = null;
+      wakePending = false;
+    }
+  }
+
+  async function runLoop() {
+    let stopWatching;
+
+    try {
+      if (!step) stopWatching = store.watchChanges?.(wake);
+
       while (!failure) {
         const now = getNow(runtime.clock);
         const monotonicNow = runtime.clock.monotonicNow();
@@ -93,10 +145,15 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
         const instance = await store.getInstance();
 
-        await recoverAttempts(now);
-        recoveryPosition = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
+        const attempts = await recoverAttempts(now);
+        const recovery = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
 
-        let progressed = false;
+        if (recoveryPosition === "0") deliveryWakeAt = Infinity;
+
+        deliveryWakeAt = Math.min(deliveryWakeAt, recovery.nextWakeAt);
+        recoveryPosition = recovery.nextPosition;
+
+        let progressed = recoveryPosition !== "0";
 
         if (!stopRequested && attemptsStarted < maximumAttempts) {
           if (!refreshComplete) {
@@ -118,16 +175,21 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
               if (refresh.committed) refreshPosition = schedule.position;
             }
 
-            progressed = !refreshComplete;
+            progressed ||= !refreshComplete;
           }
 
           const lease = await store.getLease();
+          if (lease.bindingsDirty) await reportChanges(now);
+
           const schedules = await store.getDueSchedules({ now, afterPosition: lease.lastSchedulePosition, limit: 1 });
 
-          if (schedules[0]) {
+          if (schedules[0] && !blockedScheduleIds.has(schedules[0].scheduleId)) {
             const evaluation = await evaluateScheduleSafely(store, schedules[0], instance, owner, runtime, now);
 
-            progressed ||= evaluation.committed && evaluation.progressed && !evaluation.capacityBlocked;
+            // Walk past a blocked schedule, but stop once the due cursor wraps
+            // to the first blocker. Settlement or a later wake starts a new scan.
+            if (evaluation.committed && evaluation.capacityBlocked) blockedScheduleIds.add(schedules[0].scheduleId);
+            progressed ||= evaluation.committed && (evaluation.progressed || evaluation.capacityBlocked);
 
             if (evaluation.materializedQueuePosition && BigInt(evaluation.materializedQueuePosition) > BigInt(dispatchWrapUpperPosition)) {
               dispatchWrapUpperPosition = evaluation.materializedQueuePosition;
@@ -145,19 +207,42 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           let scanned = 0;
 
           for (const delivery of eligible) {
-            if (failure || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
+            if (failure || stopRequested || hasStepDeadlineElapsed() || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
 
             if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchWrapUpperPosition)) break;
+
+            const admission = await prepareAdmission(store, delivery, instance, owner, registrations, getNow(runtime.clock));
+
+            // A slow read can exhaust the step before the claim. Leave this candidate for the next owner.
+            if (failure || stopRequested || hasStepDeadlineElapsed()) break;
+
+            const previousPosition = dispatchPosition;
 
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
 
-            const admission = await prepareAdmission(store, delivery, instance, owner, runtime, now);
-
-            if (failure || stopRequested) break;
             if (!admission) continue;
 
-            const admissionCommit = await store.admitAttempt(admission.plan);
+            // Reserve before awaiting the claim so simultaneous instances cannot overrun the process bound.
+            const reservation = reserveHostCall(admission.action.config, registrations);
+
+            if (!reservation) continue;
+
+            const admittedMonotonicAt = runtime.clock.monotonicNow();
+            let admissionCommit;
+
+            try {
+              admissionCommit = await store.admitAttempt(admission.plan);
+            } finally {
+              if (!admissionCommit?.committed || failure) releaseHostCall(reservation);
+            }
+
+            if (admissionCommit.nextDispatchAt) {
+              dispatchWakeAt = Date.parse(admissionCommit.nextDispatchAt);
+              dispatchPosition = previousPosition;
+              scanned -= 1;
+              break;
+            }
 
             if (!admissionCommit.committed) continue;
 
@@ -170,21 +255,35 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             attemptsStarted += 1;
             progressed = true;
 
+            // A first admission may establish a retry-duration deadline
+            // behind the current recovery cursor.
+            if (admission.delivery.retryDeadlineAt) deliveryWakeAt = Math.min(deliveryWakeAt, Date.parse(admission.delivery.retryDeadlineAt));
+
             const controller = new AbortController();
-            const invocation = { controller, admittedMonotonicAt: runtime.clock.monotonicNow(), promise: null };
+            const invocation = {
+              controller, reservation, admittedMonotonicAt, promise: null,
+              transmissionStarted: admission.action.config.kind === "http" ? false : undefined,
+            };
 
             active.set(admission.attempt.attemptId, invocation);
-            invocation.promise = invokeDelivery(admission, invocation).finally(() => active.delete(admission.attempt.attemptId));
+            invocation.promise = invokeDelivery(admission, invocation).finally(() => {
+              releaseHostCall(reservation);
+              active.delete(admission.attempt.attemptId);
+              wake();
+            });
           }
 
           if (failure) break;
-          if (scanned) await store.advanceDispatchCursor(owner, now, dispatchPosition);
-          if (scanned === instance.settings.admissionBatchSize || (step && !dispatchWrapped && scanned > 0)) progressed = true;
+          if (scanned && dispatchPosition !== lease.lastDeliveryPosition) await store.advanceDispatchCursor(owner, now, dispatchPosition);
 
-          if (!step && scanned < instance.settings.admissionBatchSize) {
-            dispatchPosition = "0";
-            dispatchWrapped = false;
-          }
+          const moreCandidates = scanned === instance.settings.admissionBatchSize || (!dispatchWrapped && scanned > 0);
+
+          progressed ||= dispatchWakeAt === Infinity && moreCandidates;
+        }
+
+        if (hasStepDeadlineElapsed()) {
+          stoppedReason = "deadline";
+          break;
         }
 
         if (step && !active.size && (!progressed || attemptsStarted >= maximumAttempts)) {
@@ -192,23 +291,53 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           break;
         }
 
-        await runtime.wait(progressed ? 0 : 25);
+        if (progressed) {
+          await runtime.wait(0);
+          continue;
+        }
+
+        // Finished one complete sweep. A full skipped page alone must never
+        // restart it. Only new work, a deadline, or reconciliation can do so.
+        const nextEvaluationAt = stopRequested || step ? null : await store.getNextEvaluationAt(now);
+        const utcDeadline = Math.min(attempts.utcDeadline, nextEvaluationAt ? Date.parse(nextEvaluationAt) : Infinity, deliveryWakeAt, dispatchWakeAt);
+        const elapsedDeadline = Math.min(attempts.elapsedDeadline, deadlineAt, stopDeadline, heartbeatAt + 2000);
+
+        blockedScheduleIds.clear();
+        dispatchWakeAt = Infinity;
+        if (!step) {
+          dispatchPosition = "0";
+          dispatchWrapped = true;
+        }
+
+        await waitForWork(Math.min(1000, utcDeadline - runtime.clock.now(), elapsedDeadline - runtime.clock.monotonicNow()));
       }
     } catch (error) {
       failure ??= createEngineFailure(error, owner);
     } finally {
+      stopWatching?.();
+
+      const draining = [];
+
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
-        invocation.controller.abort();
+        abandonInvocation(invocation);
+
+        // The aborted sender can still prove that a pending credential lookup never transmitted.
+        if (!failure && stoppedReason === "deadline" && invocation.transmissionStarted === false) {
+          draining.push(settleTimeout(attemptId, true).catch((error) => recordOwnershipLoss(error, attemptId)));
+        } else {
+          draining.push(invocation.promise);
+        }
       }
 
       // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
       try {
-        await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
+        if (draining.length) await Promise.race([Promise.allSettled(draining), runtime.wait(250)]);
       } catch (error) {
         failure ??= createEngineFailure(error, owner);
       }
 
+      released = true;
       try { await store.releaseLease(owner); } catch {}
     }
 
@@ -234,21 +363,59 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     return buildResult(operation, {}, instance.instanceId, now, data);
   }
 
+  async function reportChanges(now) {
+    const report = await store.refreshBindings(owner, now, capabilities);
+
+    if (bindingDigest === report.bindingDigest) return;
+
+    bindingDigest = report.bindingDigest;
+    if (!runtime.onSkippedBindingsChange) return;
+
+    const observation = {
+      ownerId, ownerEpoch: owner.ownerEpoch, skippedBindings: report.skippedBindings,
+      skippedBindingCount: report.skippedBindingCount,
+    };
+
+    // The observer may call stop(). Never await completion from the engine loop itself.
+    try { Promise.resolve(runtime.onSkippedBindingsChange(observation)).catch(() => {}); } catch {}
+  }
+
   async function recoverAttempts(now) {
     const attempts = await store.getActiveAttempts();
+    let utcDeadline = Infinity;
+    let elapsedDeadline = Infinity;
 
     for (const attempt of attempts) {
       const invocation = active.get(attempt.attemptId);
       const delivery = await store.getRecord("deliveries", attempt.deliveryId);
       const elapsed = invocation && runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= delivery.policies.retry.attemptTimeoutMs;
 
-      if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) continue;
+      if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) {
+        utcDeadline = Math.min(utcDeadline, Date.parse(attempt.deadlineAt));
+        if (invocation) elapsedDeadline = Math.min(elapsedDeadline, invocation.admittedMonotonicAt + delivery.policies.retry.attemptTimeoutMs);
+        continue;
+      }
 
-      invocation?.controller.abort();
-      if (step) uncertainAttemptIds.add(attempt.attemptId);
+      if (invocation) {
+        abandonInvocation(invocation);
+        active.delete(attempt.attemptId);
+      }
 
-      if (await settleEvidence(store, owner, attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement.", receipt: null }, runtime, now)) attemptsSettled += 1;
+      await settleTimeout(attempt.attemptId, invocation?.transmissionStarted === false);
     }
+
+    return { utcDeadline, elapsedDeadline };
+  }
+
+  async function settleTimeout(attemptId, beforeTransmission) {
+    // Only the live sender can establish that it never queued any request bytes.
+    const evidence = beforeTransmission
+      ? { outcome: "temporaryFailure", effect: "none", code: "HTTP_PRE_SEND_TIMEOUT" }
+      : { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement." };
+
+    if (step && !beforeTransmission) uncertainAttemptIds.add(attemptId);
+    if (await settleEvidence(store, owner, attemptId, evidence, runtime)) attemptsSettled += 1;
+    if (beforeTransmission) uncertainAttemptIds.delete(attemptId);
   }
 
   async function invokeDelivery(admission, invocation) {
@@ -257,37 +424,52 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     try {
       const mayInvoke = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
 
-      if (failure || invocation.controller.signal.aborted) {
+      if (released || failure || (invocation.controller.signal.aborted && stoppedReason !== "deadline")) {
         uncertainAttemptIds.add(admission.attempt.attemptId);
         return;
       }
 
       let evidence;
 
-      if (!mayInvoke) {
+      if (!mayInvoke || invocation.controller.signal.aborted || hasStepDeadlineElapsed()) {
         evidence = { outcome: "canceledBeforeInvocation", effect: "none", startedAt: null, code: "ADMISSION_INVALIDATED", diagnostic: "Invocation was prevented by a final state check." };
       } else {
         runtime.fault?.("invocation:beforeEffect");
         invokingAdapter = true;
         evidence = await runtime.adapter(admission.action.config, admission.envelope, {
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
-          attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
+          attemptTimeoutMs: Math.min(admission.delivery.policies.retry.attemptTimeoutMs, deadlineAt - invocation.admittedMonotonicAt),
+          admittedMonotonicAt: invocation.admittedMonotonicAt,
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
+          onTransmission() { invocation.transmissionStarted = true; },
+          async checkInvocation() {
+            if (released || failure || invocation.controller.signal.aborted || hasStepDeadlineElapsed()) return false;
+
+            try {
+              const authorized = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+
+              return authorized && !hasStepDeadlineElapsed();
+            } catch (error) {
+              recordOwnershipLoss(error, admission.attempt.attemptId);
+              return false;
+            }
+          },
         });
         invokingAdapter = false;
+        if (released || failure) return;
+        if (!attemptOutcomes.includes(evidence.outcome)) {
+          evidence = { outcome: "uncertain", effect: "possible", code: "INVALID_ACTION_OUTCOME" };
+        }
         runtime.fault?.("invocation:afterEffect");
       }
 
-      const now = getNow(runtime.clock);
-      const elapsed = runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= admission.delivery.policies.retry.attemptTimeoutMs;
-
-      if ((now >= admission.attempt.deadlineAt || elapsed) && evidence.outcome !== "canceledBeforeInvocation") {
-        evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation result was observed after its deadline." };
+      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, invocation)) {
+        attemptsSettled += 1;
+        if (stoppedReason === "deadline" && evidence.effect === "none") uncertainAttemptIds.delete(admission.attempt.attemptId);
       }
-
-      if (step && evidence.outcome === "uncertain") uncertainAttemptIds.add(admission.attempt.attemptId);
-      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
+      if (step && (invocation.uncertain || evidence.outcome === "uncertain")) uncertainAttemptIds.add(admission.attempt.attemptId);
     } catch (error) {
+      if (released) return;
       if (step) uncertainAttemptIds.add(admission.attempt.attemptId);
 
       if (!invokingAdapter && recordOwnershipLoss(error, admission.attempt.attemptId)) return;
@@ -295,7 +477,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       try {
         const evidence = { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." };
 
-        if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, getNow(runtime.clock))) attemptsSettled += 1;
+        if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime)) attemptsSettled += 1;
       } catch (settlementError) {
         recordOwnershipLoss(settlementError, admission.attempt.attemptId);
       }
@@ -310,6 +492,37 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
     return true;
   }
+}
+
+function reserveHostCall(config, registrations) {
+  const callback = config.kind === "handler" ? registrations.handlers[config.name]
+    : config.kind === "http" && config.credentialRef ? registrations.credentialProviders[config.credentialRef] : null;
+
+  if (!callback) return {};
+  if (pendingCalls.size >= 256 || abandonedByFunction.get(callback) >= 8) return null;
+
+  const reservation = { callback, abandoned: false };
+
+  pendingCalls.add(reservation);
+
+  return reservation;
+}
+
+function abandonInvocation(invocation) {
+  const reservation = invocation.reservation;
+
+  if (reservation.callback && !reservation.abandoned) {
+    reservation.abandoned = true;
+    abandonedByFunction.set(reservation.callback, (abandonedByFunction.get(reservation.callback) ?? 0) + 1);
+  }
+
+  invocation.controller.abort();
+}
+
+function releaseHostCall(reservation) {
+  if (!pendingCalls.delete(reservation) || !reservation.abandoned) return;
+
+  abandonedByFunction.set(reservation.callback, abandonedByFunction.get(reservation.callback) - 1);
 }
 
 function createEngineFailure(error, owner, startupPhase) {
@@ -357,14 +570,19 @@ function getOwnershipLoss(error, owner) {
 }
 
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
-  let deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
-
-  if (!deliveries.length && afterPosition !== "0") deliveries = await store.getRecoveryDeliveries({ limit: instance.settings.admissionBatchSize });
+  const deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
+  let nextWakeAt = Infinity;
 
   for (const delivery of deliveries) {
     const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
     if (schedule.state === "paused") continue;
+
+    const retryAt = ["waiting", "retrying"].includes(delivery.state) ? delivery.nextAttemptAt : null;
+
+    for (const deadline of [retryAt, delivery.expiresAt, delivery.retryDeadlineAt, getReplaySafetyDeadline(delivery)]) {
+      if (deadline && deadline > now) nextWakeAt = Math.min(nextWakeAt, Date.parse(deadline));
+    }
 
     const terminalGate = getTerminalGate(delivery, schedule, now, { admission: delivery.state !== "inFlight" });
     const mustHold = delivery.state !== "inFlight" && (!canReplay(delivery, now)
@@ -390,19 +608,27 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
     await store.reconcileDeliveries(plan);
   }
 
-  return deliveries.at(-1)?.position ?? "0";
+  return {
+    nextPosition: deliveries.length === instance.settings.admissionBatchSize ? deliveries.at(-1).position : "0",
+    nextWakeAt,
+  };
 }
 
-async function prepareAdmission(store, delivery, instance, owner, runtime, now) {
+async function prepareAdmission(store, delivery, instance, owner, registrations, now) {
   const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
   if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return null;
   if (getTerminalGate(delivery, schedule, now, { admission: true })) return null;
   if (!canReplay(delivery, now) || (delivery.uncertainEffect && delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady)) return null;
 
-  const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: instance.settings.maxUnresolvedDeliveriesPerSchedule + 1 });
+  const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
 
-  if (delivery.policies.overlap !== "allow" && unresolved[0]?.deliveryId !== delivery.deliveryId) return null;
+  if (getMissingBinding(action.config, registrations)) return null;
+  if (delivery.policies.overlap !== "allow") {
+    const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 1 });
+
+    if (unresolved[0]?.deliveryId !== delivery.deliveryId) return null;
+  }
 
   const counters = await store.getCounters();
   const plan = createPlan(instance, counters, now);
@@ -411,10 +637,9 @@ async function prepareAdmission(store, delivery, instance, owner, runtime, now) 
   addExpectation(plan, "schedules", schedule.scheduleId, schedule);
   addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
 
-  const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
   const firstAttemptAt = delivery.firstAttemptAt ?? now;
   const nextDelivery = {
-    ...delivery, state: "inFlight", deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
+    ...delivery, state: "inFlight", readyAttemptId: null, deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
     firstAttemptAt, attemptCount: increment(delivery.attemptCount), lastAttemptId: createId(), blockReason: null,
     retryDeadlineAt: delivery.retryDeadlineAt ?? (delivery.policies.retry.retryDurationMs === null ? null : addTime(firstAttemptAt, delivery.policies.retry.retryDurationMs)),
     _manualReady: false,
@@ -429,6 +654,8 @@ async function prepareAdmission(store, delivery, instance, owner, runtime, now) 
       ? getReplaySafetyDeadline(nextDelivery) : null,
   };
   const envelope = buildCommandEnvelope(instance, nextDelivery, attempt);
+
+  if (action.config.kind !== "command") envelope.format = "agent-schedules/delivery";
 
   addChange(plan, "deliveries", nextDelivery);
   addChange(plan, "attempts", attempt);
@@ -449,7 +676,7 @@ export function buildCommandEnvelope(instance, delivery, attempt) {
   };
 }
 
-async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
+async function settleEvidence(store, owner, attemptId, evidence, runtime, invocation) {
   for (let retry = 0; retry < 20; retry += 1) {
     const attempt = await store.getRecord("attempts", attemptId);
 
@@ -462,6 +689,7 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
       if (!delivery) return false;
 
       const instance = await store.getInstance();
+      const now = getNow(runtime.clock);
       const plan = createPlan(instance, await store.getCounters(), now);
 
       plan.owner = owner;
@@ -473,7 +701,10 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
         _lateEvidence: [...(attempt._lateEvidence ?? []), { ...evidence, observedAt: now }].slice(-2),
       });
       addChange(plan, "deliveries", {
-        ...delivery, acceptanceReceipt: evidence.receipt ?? delivery.acceptanceReceipt,
+        ...delivery,
+        acceptanceReceipt: delivery.lastAttemptId === attemptId
+          ? evidence.receipt ?? delivery.acceptanceReceipt
+          : delivery.acceptanceReceipt ?? evidence.receipt ?? null,
         _effectAccepted: delivery._effectAccepted || evidence.effect === "accepted",
         deliveryRevision: increment(delivery.deliveryRevision),
       });
@@ -489,6 +720,16 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
     const schedule = await store.getRecord("schedules", delivery.scheduleId);
     const instance = await store.getInstance();
     const counters = await store.getCounters();
+
+    // A conflicting edit can force settlement to cross a deadline before the next conditional write.
+    const now = getNow(runtime.clock);
+
+    if (invocation && invocation.transmissionStarted !== false && evidence.outcome !== "canceledBeforeInvocation"
+      && (now >= attempt.deadlineAt || runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= delivery.policies.retry.attemptTimeoutMs)) {
+      evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation missed its settlement deadline." };
+      invocation.uncertain = true;
+    }
+
     const plan = createPlan(instance, counters, now);
 
     plan.owner = owner;

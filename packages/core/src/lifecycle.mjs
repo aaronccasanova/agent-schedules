@@ -36,7 +36,7 @@ export function getTerminalGate(delivery, schedule, now, { admission = false } =
 }
 
 export function transitionDelivery(delivery, state, now, blockReason = null) {
-  return { ...delivery, state, blockReason, terminalAt: ["accepted", "expired", "failed", "canceled"].includes(state) ? now : null, deliveryRevision: increment(delivery.deliveryRevision) };
+  return { ...delivery, state, readyAttemptId: null, blockReason, terminalAt: ["accepted", "expired", "failed", "canceled"].includes(state) ? now : null, deliveryRevision: increment(delivery.deliveryRevision) };
 }
 
 export function settleDelivery(delivery, schedule, attempt, evidence, now, random) {
@@ -60,6 +60,7 @@ export function settleDelivery(delivery, schedule, attempt, evidence, now, rando
 
   // An older result contributes evidence, never the current attempt's disposition.
   if (delivery.lastAttemptId && delivery.lastAttemptId !== attempt.attemptId) {
+    nextDelivery.acceptanceReceipt = delivery.acceptanceReceipt ?? evidence.receipt ?? null;
     return { delivery: nextDelivery, attempt: { ...settledAttempt, staleResult: true } };
   }
 

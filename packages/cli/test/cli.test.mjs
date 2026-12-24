@@ -193,7 +193,24 @@ test.test("an installed snapshot invokes independently and reports its packaged 
   const manifest = JSON.parse(fs.readFileSync(path.join(installedDirPath, "snapshot.json"), "utf8"));
 
   assert.equal(buildData.runtime.temporalAvailable, true);
+  assert.deepEqual(buildData.adapters, ["command", "http", "handler"]);
+  assert.deepEqual(manifest.storageFormats, ["agent-schedules/sqlite-5"]);
   assert.deepEqual(manifest.storageFormats, buildData.storageFormats);
+  assert.ok(fs.existsSync(path.join(installedDirPath, "packages/storage-sqlite/dist/adopt.mjs")));
+  assert.ok(fs.existsSync(path.join(installedDirPath, "packages/adapter-http/dist/index.mjs")));
+
+  const schema = childProcess.spawnSync(path.join(installedDirPath, "bin/agent-schedules"), [
+    "schema", "--input", JSON.stringify({ operations: ["signalDeliveryReady", "applyDefinitions", "createAction"] }),
+  ], { cwd: os.tmpdir(), encoding: "utf8", env: { PATH: path.dirname(process.execPath) } });
+
+  assert.equal(schema.status, 0, schema.stderr);
+
+  const { adapters, resources, operations } = JSON.parse(schema.stdout).data;
+
+  assert.deepEqual(adapters, buildData.adapters);
+  assert.ok(operations.signalDeliveryReady && operations.applyDefinitions && operations.createAction);
+  assert.ok(resources.RebindPreview && resources.HttpAcknowledgment && resources.DeliveryEnvelope);
+  assert.ok(resources.CommandActionConfig && resources.HttpActionConfig && resources.HandlerActionConfig);
   assert.equal(manifest.sourceCommit, buildData.sourceCommit);
   assert.equal(manifest.dirty, buildData.dirty);
   assert.equal(manifest.contractDigest, buildData.contractDigest);

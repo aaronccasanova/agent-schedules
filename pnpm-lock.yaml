@@ -10,6 +10,8 @@ importers:
 
   packages/adapter-command: {}
 
+  packages/adapter-http: {}
+
   packages/cli:
     dependencies:
       '@agent-schedules/adapter-command':
@@ -24,6 +26,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@agent-schedules/adapter-http':
+        specifier: workspace:*
+        version: link:../adapter-http
       '@agent-schedules/adapter-command':
         specifier: workspace:*
         version: link:../adapter-command

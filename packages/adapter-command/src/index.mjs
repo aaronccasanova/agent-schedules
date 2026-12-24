@@ -3,11 +3,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as performanceHooks from "node:perf_hooks";
 
+import { parseActionResult } from "../../core/src/action-result.mjs";
+
+export { parseActionResult };
+
 const captureLimit = 8_192;
 const diagnosticLimit = 2_048;
 const commandEnvelopeLimit = 131_072;
 const boundaries = ["commandCompleted", "endpointAccepted", "durablePublication", "durableInput"];
-const outcomes = ["accepted", "retryableFailure", "blocked", "permanentRejection", "uncertain"];
 const transientSpawnCodes = new Set(["EAGAIN", "EMFILE", "ENFILE", "ENOMEM", "ETXTBSY"]);
 
 export async function executeCommand(config, envelope, context = {}) {
@@ -61,11 +64,15 @@ export async function executeCommand(config, envelope, context = {}) {
     environment = await loadEnvironment(commandConfig, execution);
   } catch (error) {
     return buildResult(execution, {
-      outcome: transientSpawnCodes.has(error.code) ? "retryableFailure" : "blocked",
+      outcome: transientSpawnCodes.has(error.code) ? "temporaryFailure" : "blocked",
       effect: "none",
       code: transientSpawnCodes.has(error.code) ? "COMMAND_RESOURCE_UNAVAILABLE" : "ACTION_BLOCKED",
       diagnostic: "Command configuration or credentials are unavailable or invalid.",
     });
+  }
+
+  if (context.checkInvocation && !await context.checkInvocation()) {
+    return buildInterruptedResult(execution, "ADMISSION_INVALIDATED");
   }
 
   const interruption = getInterruption(execution);
@@ -136,42 +143,6 @@ export function validateCommandConfig(config) {
   if (Buffer.byteLength(JSON.stringify(config)) > 262_144) throw new TypeError("Command configuration exceeds its byte limit.");
 
   return {...config, arguments: [...config.arguments], environment: {...environment}, credentialFiles: {...credentialFiles}, replaySafety: {...config.replaySafety}, resultMode, targetResolution};
-}
-
-export function parseActionResult(content, envelope) {
-  const actionResult = parseStrictJson(content);
-
-  validateClosedObject(actionResult, ["format", "deliveryId", "outcome", "effect", "code", "message", "receipt"]);
-
-  if (actionResult.format !== "agent-schedules/action-result" || actionResult.deliveryId !== envelope.deliveryId || !outcomes.includes(actionResult.outcome)) {
-    throw new TypeError("Invalid command action result.");
-  }
-
-  const effects = actionResult.outcome === "accepted" ? ["accepted"] : actionResult.outcome === "uncertain" ? ["possible"] : ["none", "possible"];
-
-  if (!effects.includes(actionResult.effect)) throw new TypeError("Invalid action effect evidence.");
-
-  if (Object.hasOwn(actionResult, "code")) validateString(actionResult.code, 1_024);
-  if (Object.hasOwn(actionResult, "message")) validateString(actionResult.message, 2_048);
-
-  if (Object.hasOwn(actionResult, "receipt")) {
-    validateClosedObject(actionResult.receipt, ["deliveryId", "acceptanceBoundary", "receiverId", "receiptId", "acceptedAt"]);
-
-    if (actionResult.receipt.deliveryId !== envelope.deliveryId || actionResult.receipt.acceptanceBoundary !== envelope.acceptanceBoundary) {
-      throw new TypeError("Command receipt does not match the delivery.");
-    }
-
-    validateString(actionResult.receipt.receiverId, 1_024, {nonempty: true});
-    validateString(actionResult.receipt.receiptId, 1_024, {nonempty: true});
-
-    actionResult.receipt.acceptedAt = parseInstant(actionResult.receipt.acceptedAt);
-  }
-
-  if (actionResult.outcome === "accepted" && envelope.acceptanceBoundary !== "commandCompleted" && !actionResult.receipt) {
-    throw new TypeError("Command acceptance requires a matching receipt.");
-  }
-
-  return actionResult;
 }
 
 async function loadEnvironment(config, execution) {
@@ -377,7 +348,7 @@ function buildInterruptedResult(execution, code, evidence = {}) {
 
 function buildSpawnFailure(execution, error) {
   return buildResult(execution, {
-    outcome: transientSpawnCodes.has(error.code) ? "retryableFailure" : "blocked",
+    outcome: transientSpawnCodes.has(error.code) ? "temporaryFailure" : "blocked",
     effect: "none",
     code: transientSpawnCodes.has(error.code) ? "COMMAND_RESOURCE_UNAVAILABLE" : "ACTION_BLOCKED",
     diagnostic: "Command could not be started.",
@@ -502,138 +473,4 @@ function validateEnvironmentName(name) {
   validateString(name, 128, {allowNul: false, nonempty: true});
 
   if (name.includes("=")) throw new TypeError("Invalid environment name.");
-}
-
-function parseInstant(value) {
-  const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
-
-  if (!match) throw new TypeError("Invalid receipt instant.");
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const daysInMonth = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const offset = match[8];
-
-  if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1] || Number(match[4]) > 23 || Number(match[5]) > 59 || Number(match[6]) > 59 || (offset !== "Z" && (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(4)) > 59))) {
-    throw new TypeError("Invalid receipt instant.");
-  }
-
-  const instant = new Date(value);
-  const normalizedInstant = instant.toISOString();
-
-  if (normalizedInstant.length !== 24) throw new TypeError("Receipt instant is outside the supported range.");
-
-  return normalizedInstant;
-}
-
-function parseStrictJson(content) {
-  const source = typeof content === "string" ? content : new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(content);
-
-  validateString(source, captureLimit);
-
-  let position = 0;
-
-  function skipWhitespace() {
-    while (/^[\t\n\r ]$/.test(source[position] ?? "")) position += 1;
-  }
-
-  function parseString() {
-    const start = position;
-
-    position += 1;
-
-    while (position < source.length) {
-      const character = source[position++];
-
-      if (character === "\\") {
-        position += 1;
-        continue;
-      }
-
-      if (character !== '"') continue;
-
-      const value = JSON.parse(source.slice(start, position));
-
-      validateString(value, captureLimit);
-      return value;
-    }
-
-    throw new TypeError("Unterminated JSON string.");
-  }
-
-  function parseValue(depth = 0) {
-    if (depth > 32) throw new TypeError("JSON nesting is too deep.");
-
-    skipWhitespace();
-
-    const character = source[position];
-
-    if (character === '"') return parseString();
-
-    if (character === "{" || character === "[") {
-      const object = character === "{";
-      const value = object ? {} : [];
-      const keys = new Set();
-      const closing = object ? "}" : "]";
-
-      position += 1;
-      skipWhitespace();
-
-      if (source[position] === closing) {
-        position += 1;
-        return value;
-      }
-
-      while (position < source.length) {
-        skipWhitespace();
-        let key;
-
-        if (object) {
-          if (source[position] !== '"') throw new TypeError("Invalid JSON property.");
-
-          key = parseString();
-          skipWhitespace();
-
-          if (keys.has(key) || source[position++] !== ":") throw new TypeError("Duplicate or invalid JSON property.");
-
-          keys.add(key);
-        }
-
-        const member = parseValue(depth + 1);
-
-        if (object) Object.defineProperty(value, key, {value: member, enumerable: true, configurable: true, writable: true});
-        else value.push(member);
-
-        skipWhitespace();
-
-        const delimiter = source[position++];
-
-        if (delimiter === closing) return value;
-        if (delimiter !== ",") throw new TypeError("Invalid JSON delimiter.");
-      }
-
-      throw new TypeError("Unterminated JSON object.");
-    }
-
-    const token = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(source.slice(position));
-
-    if (!token) throw new TypeError("Invalid JSON value.");
-
-    position += token[0].length;
-
-    const value = JSON.parse(token[0]);
-
-    if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("Non-finite JSON number.");
-
-    return value;
-  }
-
-  const value = parseValue();
-
-  skipWhitespace();
-
-  if (position !== source.length) throw new TypeError("Extra JSON content.");
-
-  return value;
 }

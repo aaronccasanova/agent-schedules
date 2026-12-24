@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 
 export const rootDirPath = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..");
-export const packageNames = ["core", "storage-sqlite", "adapter-command", "cli"];
+export const packageNames = ["core", "storage-sqlite", "adapter-command", "adapter-http", "cli"];
 
 export function build() {
   if ((Number(process.versions.node.split(".")[0]) < 26 || (Number(process.versions.node.split(".")[0]) === 26 && Number(process.versions.node.split(".")[1]) < 15)) || typeof Temporal === "undefined") throw new Error("Build requires Node 26.15.0 or later with native Temporal.");

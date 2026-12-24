@@ -29,7 +29,7 @@ Consumers pin a Git commit. Package `version` fields are inert placeholders. The
 
 ## State and removal
 
-Keep source, built code, installed snapshots, manifests/databases, and credentials in separate locations. Instance creation refuses state inside the installation tree. Removing a snapshot does not remove its instance. To upgrade, create a new snapshot and choose it explicitly. Unsupported stored formats are refused rather than migrated.
+Keep source, built code, installed snapshots, manifests/databases, and credentials in separate locations. Instance creation refuses state inside the installation tree. Removing a snapshot does not remove its instance. To upgrade, create a new snapshot and choose it explicitly. Unsupported stored formats are refused. Use [explicit offline adoption](adoption.md) for sqlite-4.
 
 Copying or restoring older state can resurrect obligations or lose accepted work. It isn't ordinary crash recovery. There is no backup-restore continuity guarantee in this draft.
 

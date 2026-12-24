@@ -37,7 +37,7 @@ test.test("expiry precedes retry duration and neither deadline is extended by a 
 
 test.test("no-effect failure cannot erase inherited uncertainty", () => {
   const delivery = createDelivery({ uncertainEffect: true, action: { replaySafety: { mode: "unproven" } } });
-  const settlement = settleDelivery(delivery, schedule, attempt, { outcome: "retryableFailure", effect: "none" }, now, () => 0);
+  const settlement = settleDelivery(delivery, schedule, attempt, { outcome: "temporaryFailure", effect: "none" }, now, () => 0);
 
   assert.equal(settlement.delivery.uncertainEffect, true);
   assert.equal(settlement.delivery.state, "held");
@@ -62,7 +62,7 @@ test.test("finite deduplication uses the original first attempt and excludes exa
 
 test.test("seeded exponential backoff applies jitter after the cap", () => {
   const delivery = createDelivery({ attemptCount: "12", policies: { retry: { initialBackoffMs: 1000, maxBackoffMs: 300000 } } });
-  const settlement = settleDelivery(delivery, schedule, attempt, { outcome: "retryableFailure", effect: "none" }, now, () => 0);
+  const settlement = settleDelivery(delivery, schedule, attempt, { outcome: "temporaryFailure", effect: "none" }, now, () => 0);
 
   assert.equal(settlement.delivery.nextAttemptAt, "2026-12-15T10:02:30.000Z");
 });
@@ -90,7 +90,7 @@ for (const effect of ["none", "possible", "accepted"]) {
         action: {replaySafety: {mode: "unproven"}},
       });
       const settlement = settleDelivery(delivery, schedule, attempt, {
-        outcome: effect === "accepted" ? "accepted" : "retryableFailure", effect,
+        outcome: effect === "accepted" ? "accepted" : "temporaryFailure", effect,
       }, now, () => 0);
 
       assert.equal(settlement.delivery.state, "failed");
@@ -120,7 +120,7 @@ test.test("stale possible evidence survives a current attempt resolving pending 
     outcome: "uncertain", effect: "possible",
   }, now, () => 0);
   const currentSettlement = settleDelivery(staleSettlement.delivery, schedule, attempt, {
-    outcome: "retryableFailure", effect: "none",
+    outcome: "temporaryFailure", effect: "none",
   }, now, () => 0);
 
   assert.equal(staleSettlement.attempt.staleResult, true);
