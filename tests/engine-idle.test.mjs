@@ -57,6 +57,77 @@ test.test("idle renewal, prompt cross-process schedule pickup, and interruptible
   assert.ok(pickupMs.every((milliseconds) => milliseconds >= 0 && milliseconds < 500));
 });
 
+test.test("cross-process delivery ready interrupts long backoff while an ordinary wake preserves it", { timeout: 5000 }, async (context) => {
+  const fixture = await createFixture(context);
+  const invocations = [];
+  const idleSignals = [];
+
+  await fixture.createSchedule("reminder", { policies: { retry: { initialBackoffMs: 60000 } } });
+
+  const engine = await fixture.start({
+    random: () => 1,
+    adapter(config, envelope) {
+      invocations.push({ envelope, invokedAt: Date.now() });
+
+      return invocations.length === 1 ? { outcome: "busy", effect: "none" } : accepted;
+    },
+    wait(milliseconds, signal) {
+      if (milliseconds > 0 && signal) idleSignals.push(signal);
+
+      return timers.setTimeout(milliseconds, undefined, { signal });
+    },
+  });
+
+  await waitUntil(() => idleSignals.length > 0);
+
+  const refused = (await fixture.call("listDeliveries", { states: ["retrying"] })).items[0];
+  const query = { deliveryId: refused.deliveryId };
+
+  assert.equal(refused.lastAttemptId, invocations[0].envelope.attemptId);
+  assert.ok(Date.parse(refused.nextAttemptAt) - Date.now() > 50000);
+
+  await runCli(["schedule", "metadata"], {
+    requestId: "rename", scheduleId: "reminder", expectedControlRevision: "1", metadata: { label: "renamed" },
+  });
+  await waitUntil(() => idleSignals.length > 1);
+
+  // The owner actually woke and rescanned the queue before returning to sleep.
+  assert.equal(idleSignals[0].aborted, true);
+  assert.equal(invocations.length, 1);
+  assert.equal((await fixture.call("getDelivery", query)).nextAttemptAt, refused.nextAttemptAt);
+
+  const waiting = idleSignals.at(-1);
+  const readiness = await runCli(["delivery", "ready"], {
+    requestId: "ready", ...query, attemptId: refused.lastAttemptId,
+  });
+
+  await waitUntil(() => invocations.length > 1);
+  await engine.stop();
+
+  const pickupMs = invocations[1].invokedAt - Date.parse(readiness.recordedAt);
+
+  context.diagnostic(JSON.stringify({ readinessPickupMs: pickupMs }));
+  assert.equal(waiting.aborted, true);
+  assert.equal(readiness.data.nextAttemptAt, refused.nextAttemptAt);
+  assert.ok(pickupMs >= 0 && pickupMs < 500);
+  assert.equal(invocations.length, 2);
+  assert.equal(invocations[1].envelope.deliveryId, refused.deliveryId);
+  assert.notEqual(invocations[1].envelope.attemptId, refused.lastAttemptId);
+  assert.equal((await fixture.call("getDelivery", query)).state, "accepted");
+
+  async function runCli(command, input) {
+    const execution = await executeFile(process.execPath, [
+      path.resolve(import.meta.dirname, "../packages/cli/src/index.mjs"), ...command,
+      "--instance", fixture.manifestFilePath, "--input", JSON.stringify(input),
+    ]);
+    const result = JSON.parse(execution.stdout);
+
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+
+    return result;
+  }
+});
+
 test.test("a missed notice is repaired by periodic reconciliation", { timeout: 4000 }, async (context) => {
   const fixture = await createFixture(context);
   const idle = Promise.withResolvers();
