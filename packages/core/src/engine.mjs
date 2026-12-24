@@ -1,3 +1,4 @@
+import { getMissingBinding, snapshotRegistrations } from "./actions.mjs";
 import { addChange, addExpectation, addTime, addUncertainAttempts, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, increment, nextPosition, unresolvedStates } from "./common.mjs";
 import { evaluateSchedule, refreshCalendarSchedule } from "./evaluation.mjs";
 import { canReplay, getReplaySafetyDeadline, getTerminalGate, settleDelivery, transitionDelivery } from "./lifecycle.mjs";
@@ -5,14 +6,23 @@ import { buildEngineStatus, observeEngine } from "./observations.mjs";
 import { resourceSchemas } from "./schema.mjs";
 import { validateResource } from "./validation.mjs";
 
+// Keep a hard process bound even across successive bounded steps using a broken registration.
+const pendingCalls = new Set();
+const abandonedByFunction = new WeakMap();
+
 export async function startEngineSession(store, runtime, { maximumAttempts = Infinity, deadlineAt = Infinity, step = false, onClose } = {}) {
   const ownerId = createId();
+  const registrations = runtime.registrations ?? snapshotRegistrations();
+  const capabilities = {
+    handlers: new Set(Object.keys(registrations.handlers)),
+    credentialProviders: new Set(Object.keys(registrations.credentialProviders)),
+  };
   let owner;
   let heartbeatAt;
 
   try {
     heartbeatAt = runtime.clock.monotonicNow();
-    owner = await store.acquireLease({ ownerId, now: getNow(runtime.clock), includeMetrics: !step });
+    owner = await store.acquireLease({ ownerId, now: getNow(runtime.clock), includeMetrics: !step, capabilities });
   } catch (error) {
     throw createEngineFailure(error, { ownerId, ownerEpoch: null }, "acquisition");
   }
@@ -21,6 +31,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   const started = step ? null : buildResult("getEngineStatus", {}, instanceId, lastHeartbeatAt, buildEngineStatus(owner, metrics, lastHeartbeatAt));
   const active = new Map();
   const uncertainAttemptIds = new Set();
+  let bindingDigest = owner.bindingDigest;
+  let released = false;
   let failure = null;
   let stopRequested = false;
   let attemptsStarted = 0;
@@ -122,6 +134,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           }
 
           const lease = await store.getLease();
+          if (lease.bindingsDirty) await reportChanges(now);
+
           const schedules = await store.getDueSchedules({ now, afterPosition: lease.lastSchedulePosition, limit: 1 });
 
           if (schedules[0]) {
@@ -152,12 +166,24 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
 
-            const admission = await prepareAdmission(store, delivery, instance, owner, runtime, now);
+            const admission = await prepareAdmission(store, delivery, instance, owner, registrations, getNow(runtime.clock));
 
             if (failure || stopRequested) break;
             if (!admission) continue;
 
-            const admissionCommit = await store.admitAttempt(admission.plan);
+            // Reserve before awaiting the claim so simultaneous instances cannot overrun the process bound.
+            const reservation = reserveHostCall(admission.action.config, registrations);
+
+            if (!reservation) continue;
+
+            const admittedMonotonicAt = runtime.clock.monotonicNow();
+            let admissionCommit;
+
+            try {
+              admissionCommit = await store.admitAttempt(admission.plan);
+            } finally {
+              if (!admissionCommit?.committed || failure) releaseHostCall(reservation);
+            }
 
             if (!admissionCommit.committed) continue;
 
@@ -171,10 +197,13 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             progressed = true;
 
             const controller = new AbortController();
-            const invocation = { controller, admittedMonotonicAt: runtime.clock.monotonicNow(), promise: null };
+            const invocation = { controller, reservation, admittedMonotonicAt, promise: null };
 
             active.set(admission.attempt.attemptId, invocation);
-            invocation.promise = invokeDelivery(admission, invocation).finally(() => active.delete(admission.attempt.attemptId));
+            invocation.promise = invokeDelivery(admission, invocation).finally(() => {
+              releaseHostCall(reservation);
+              active.delete(admission.attempt.attemptId);
+            });
           }
 
           if (failure) break;
@@ -199,7 +228,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     } finally {
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
-        invocation.controller.abort();
+        abandonInvocation(invocation);
       }
 
       // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
@@ -209,6 +238,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         failure ??= createEngineFailure(error, owner);
       }
 
+      released = true;
       try { await store.releaseLease(owner); } catch {}
     }
 
@@ -234,6 +264,23 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     return buildResult(operation, {}, instance.instanceId, now, data);
   }
 
+  async function reportChanges(now) {
+    const report = await store.refreshBindings(owner, now, capabilities);
+
+    if (bindingDigest === report.bindingDigest) return;
+
+    bindingDigest = report.bindingDigest;
+    if (!runtime.onSkippedBindingsChange) return;
+
+    const observation = {
+      ownerId, ownerEpoch: owner.ownerEpoch, skippedBindings: report.skippedBindings,
+      skippedBindingCount: report.skippedBindingCount,
+    };
+
+    // The observer may call stop(). Never await completion from the engine loop itself.
+    try { Promise.resolve(runtime.onSkippedBindingsChange(observation)).catch(() => {}); } catch {}
+  }
+
   async function recoverAttempts(now) {
     const attempts = await store.getActiveAttempts();
 
@@ -244,7 +291,10 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
       if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) continue;
 
-      invocation?.controller.abort();
+      if (invocation) {
+        abandonInvocation(invocation);
+        active.delete(attempt.attemptId);
+      }
       if (step) uncertainAttemptIds.add(attempt.attemptId);
 
       if (await settleEvidence(store, owner, attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement.", receipt: null }, runtime, now)) attemptsSettled += 1;
@@ -273,8 +323,22 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
           attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
+          async checkInvocation() {
+            if (released || failure || invocation.controller.signal.aborted) return false;
+
+            try {
+              return await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+            } catch (error) {
+              recordOwnershipLoss(error, admission.attempt.attemptId);
+              return false;
+            }
+          },
         });
         invokingAdapter = false;
+        if (released || failure) return;
+        if (!resourceSchemas.Attempt.properties.outcome.anyOf[0].enum.includes(evidence.outcome)) {
+          evidence = { outcome: "uncertain", effect: "possible", code: "INVALID_ACTION_OUTCOME" };
+        }
         runtime.fault?.("invocation:afterEffect");
       }
 
@@ -288,6 +352,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       if (step && evidence.outcome === "uncertain") uncertainAttemptIds.add(admission.attempt.attemptId);
       if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
     } catch (error) {
+      if (released) return;
       if (step) uncertainAttemptIds.add(admission.attempt.attemptId);
 
       if (!invokingAdapter && recordOwnershipLoss(error, admission.attempt.attemptId)) return;
@@ -310,6 +375,37 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
     return true;
   }
+}
+
+function reserveHostCall(config, registrations) {
+  const callback = config.kind === "handler" ? registrations.handlers[config.name]
+    : config.kind === "http" && config.credentialRef ? registrations.credentialProviders[config.credentialRef] : null;
+
+  if (!callback) return {};
+  if (pendingCalls.size >= 256 || abandonedByFunction.get(callback) >= 8) return null;
+
+  const reservation = { callback, abandoned: false };
+
+  pendingCalls.add(reservation);
+
+  return reservation;
+}
+
+function abandonInvocation(invocation) {
+  const reservation = invocation.reservation;
+
+  if (reservation.callback && !reservation.abandoned) {
+    reservation.abandoned = true;
+    abandonedByFunction.set(reservation.callback, (abandonedByFunction.get(reservation.callback) ?? 0) + 1);
+  }
+
+  invocation.controller.abort();
+}
+
+function releaseHostCall(reservation) {
+  if (!pendingCalls.delete(reservation) || !reservation.abandoned) return;
+
+  abandonedByFunction.set(reservation.callback, abandonedByFunction.get(reservation.callback) - 1);
 }
 
 function createEngineFailure(error, owner, startupPhase) {
@@ -393,7 +489,7 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
   return deliveries.at(-1)?.position ?? "0";
 }
 
-async function prepareAdmission(store, delivery, instance, owner, runtime, now) {
+async function prepareAdmission(store, delivery, instance, owner, registrations, now) {
   const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
   if (!schedule || schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration) return null;
@@ -412,6 +508,8 @@ async function prepareAdmission(store, delivery, instance, owner, runtime, now) 
   addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
 
   const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
+  if (getMissingBinding(action.config, registrations)) return null;
+
   const firstAttemptAt = delivery.firstAttemptAt ?? now;
   const nextDelivery = {
     ...delivery, state: "inFlight", readyAttemptId: null, deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
@@ -429,6 +527,8 @@ async function prepareAdmission(store, delivery, instance, owner, runtime, now) 
       ? getReplaySafetyDeadline(nextDelivery) : null,
   };
   const envelope = buildCommandEnvelope(instance, nextDelivery, attempt);
+
+  if (action.config.kind !== "command") envelope.format = "agent-schedules/delivery";
 
   addChange(plan, "deliveries", nextDelivery);
   addChange(plan, "attempts", attempt);

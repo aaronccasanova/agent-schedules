@@ -52,7 +52,7 @@ export function summarizeAction(action) { return selectFields(action, actionSumm
 export function observeAction(action) {
   return {
     ...summarizeAction(action),
-    config: { ...action.config, environment: Object.fromEntries(Object.keys(action.config.environment).map((name) => [name, "[REDACTED]"])) },
+    config: action.config.kind !== "command" ? action.config : { ...action.config, environment: Object.fromEntries(Object.keys(action.config.environment).map((name) => [name, "[REDACTED]"])) },
     credentialsRedacted: true,
   };
 }
@@ -67,6 +67,7 @@ export function buildEngineStatus(lease, metrics, now) {
     ownerId: lease.ownerId, ownerEpoch: lease.ownerEpoch, leaseExpiresAt: lease.leaseExpiresAt,
     lastHeartbeatAt: lease.lastHeartbeatAt, lastReconciliationAt: lease.lastReconciliationAt,
     lastReconciliationOwnerEpoch: lease.lastReconciliationOwnerEpoch,
+    skippedBindings: lease.skippedBindings ?? [], skippedBindingCount: lease.skippedBindingCount ?? 0,
     activeAttemptCount: metrics.activeAttemptCount, unresolvedDeliveryCount: metrics.unresolvedDeliveryCount,
     unevaluatedScheduleCount: metrics.unevaluatedScheduleCount, oldestUnevaluatedAt: metrics.oldestUnevaluatedAt,
     nextEvaluationAt: metrics.nextEvaluationAt, observedAt: now,

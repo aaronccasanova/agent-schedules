@@ -226,7 +226,7 @@ export async function resolveAction(binding, store, plan) {
 
   const action = await requireRecord(store, "actions", `${binding.actionId}@${revision}`, plan);
 
-  if (action.config.kind !== "command") throw createError("CAPABILITY_UNSUPPORTED", "This runtime supports command actions only.");
+  if (!["command", "http", "handler"].includes(action.config.kind)) throw createError("CAPABILITY_UNSUPPORTED", "Unsupported action kind.");
 
   return action;
 }

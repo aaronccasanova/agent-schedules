@@ -1,0 +1,287 @@
+import * as assert from "node:assert/strict";
+import * as childProcess from "node:child_process";
+import * as events from "node:events";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as path from "node:path";
+import * as test from "node:test";
+import * as timers from "node:timers/promises";
+import * as util from "node:util";
+
+import { execute, startEngine, stepEngine } from "../packages/core/src/index.mjs";
+import { validateResult } from "../packages/core/src/validation.mjs";
+import { openSqliteStore } from "../packages/storage-sqlite/src/index.mjs";
+
+import { createDeliveryFixture } from "./create-delivery-fixture.mjs";
+
+const handler = { kind: "handler", name: "save", acceptanceBoundary: "durableInput", replaySafety: { mode: "unproven" } };
+
+for (const mode of ["step", "foreground"]) {
+  test.test("Mixed built-in and registered actions use one " + mode + " host snapshot", async (context) => {
+    const fixture = await createDeliveryFixture(context);
+    const requests = [];
+    const seen = [];
+    const endpoint = await createReceiver(context, requests);
+    const options = {
+      handlers: { save(envelope, budget) {
+        seen.push({ envelope, budget });
+        return accept(envelope);
+      } },
+      credentialProviders: { key: () => "fixture-token" },
+    };
+
+    for (const [name, config] of Object.entries({ script: fixture.command, endpoint, inbox: handler })) {
+      await fixture.createAction(name, config);
+      await fixture.call("getAction", { actionId: name });
+      await fixture.createSchedule(name, name);
+    }
+
+    const run = mode === "step" ? stepEngine({ maxAttempts: 3 }, fixture.context, options) : startEngine(fixture.context, {}, options);
+
+    options.handlers.save = () => { throw new Error("registration mutated"); };
+    delete options.credentialProviders.key;
+    if (mode === "step") {
+      const result = await run;
+
+      validateResult("stepEngine", result);
+      assert.equal(result.data.attemptsSettled, 3);
+    } else {
+      const engine = await run;
+
+      try {
+        validateResult("getEngineStatus", engine.started);
+        assert.equal(engine.started.data.skippedBindingCount, 0);
+        await waitUntil(async () => (await fixture.call("listDeliveries", { states: ["accepted"] })).items.length === 3);
+      } finally {
+        assert.ok((await engine.stop()).ok);
+      }
+    }
+
+    const deliveries = (await fixture.call("listDeliveries")).items;
+
+    assert.deepEqual(deliveries.map((delivery) => delivery.state), ["accepted", "accepted", "accepted"]);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].envelope.format, "agent-schedules/delivery");
+    assert.ok(seen[0].budget.signal instanceof AbortSignal);
+    assert.ok(seen[0].budget.deadlineMs > 0 && seen[0].budget.deadlineMs <= 30000);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].authorization, "Bearer fixture-token");
+    assert.equal(JSON.stringify(requests[0].envelope).includes("fixture-token"), false);
+    assert.deepEqual((await fixture.call("getBuild")).adapters, ["command", "http", "handler"]);
+    assert.deepEqual((await fixture.call("getSchema")).adapters, ["command", "http", "handler"]);
+  });
+}
+
+test.test("Missing pins are reported at acquisition, on change, and across takeover without charging failed attempts", async (context) => {
+  const fixture = await createDeliveryFixture(context, { settings: { admissionBatchSize: 2 } });
+  const endpoint = await createReceiver(context, []);
+  const reports = [];
+
+  await fixture.createAction("old", handler);
+  await fixture.createAction("other", endpoint);
+  await fixture.createAction("healthy");
+  for (let index = 0; index < 6; index += 1) await fixture.createSchedule("missing-" + index, "old");
+  await fixture.call("updateAction", { requestId: "edit", actionId: "old", expectedActionRevision: "1", config: fixture.command });
+  await fixture.createSchedule("healthy", "healthy");
+
+  const engine = await startEngine(fixture.context, {}, { onSkippedBindingsChange: (report) => reports.push(report) });
+
+  try {
+    const ownerId = engine.started.data.ownerId;
+
+    assert.deepEqual(engine.started.data.skippedBindings, [{
+      ownerId, ownerEpoch: "1", actionId: "old", actionRevision: "1", reason: "missingHandler",
+    }]);
+    await waitUntil(async () => (await fixture.call("listDeliveries", { scheduleId: "healthy" })).items[0]?.state === "accepted");
+    await fixture.createSchedule("new", "other");
+    await waitUntil(() => reports.some((report) => report.skippedBindingCount === 2));
+    const status = await fixture.call("getEngineStatus");
+
+    assert.equal(status.skippedBindings[1].reason, "missingCredentialProvider");
+    assert.equal(status.skippedBindings[1].ownerId, ownerId);
+    await waitUntil(async () => (await fixture.call("getSchedule", { scheduleId: "new" })).exhausted);
+    assert.equal((await fixture.call("listAttempts")).items.length, 1);
+    assert.ok((await fixture.call("listDeliveries", { states: ["waiting"] })).items.every((delivery) => delivery.attemptCount === "0"));
+    await fixture.call("pauseSchedule", { scheduleId: "new", expectedControlRevision: "1", requestId: "pause" });
+    await waitUntil(() => reports.at(-1)?.skippedBindingCount === 1);
+  } finally {
+    await engine.stop();
+  }
+
+  const missing = await stepEngine({}, fixture.context);
+
+  assert.equal(missing.data.attemptsStarted, 0);
+  assert.equal(missing.data.engine.skippedBindings[0].actionRevision, "1");
+
+  const result = await execute("stepEngine", { maxAttempts: 8 }, fixture.context, { handlers: { save: accept } });
+
+  assert.equal(result.data.attemptsStarted, 6);
+  const finished = await startEngine(fixture.context);
+
+  assert.equal(finished.started.data.skippedBindingCount, 0);
+  await finished.stop();
+});
+
+test.test("A hung handler relinquishes the only slot at its deadline. Late evidence cannot revive the hold", async (context) => {
+  const fixture = await createDeliveryFixture(context, { settings: { maxActiveAttempts: 1 } });
+  const pending = Promise.withResolvers();
+  let saved;
+  let signal;
+
+  await fixture.createAction("slow", handler);
+  await fixture.createAction("healthy", { ...handler, name: "other" });
+  await fixture.createSchedule("slow", "slow", { policies: { retry: { attemptTimeoutMs: 70 } } });
+  await fixture.createSchedule("healthy", "healthy");
+  const engine = await startEngine(fixture.context, {}, { handlers: {
+    save(envelope, budget) {
+      saved = envelope;
+      signal = budget.signal;
+      return pending.promise;
+    },
+    other: accept,
+  } });
+
+  try {
+    await waitUntil(async () => (await fixture.call("listDeliveries", { scheduleId: "healthy" })).items[0]?.state === "accepted");
+    assert.ok(signal.aborted);
+    pending.resolve(accept(saved));
+    await waitUntil(async () => (await fixture.call("getAttempt", { attemptId: saved.attemptId })).staleResult);
+    const delivery = await fixture.call("getDelivery", { deliveryId: saved.deliveryId });
+
+    assert.equal(delivery.state, "held");
+    assert.equal(delivery.acceptanceReceipt.receiptId, saved.deliveryId);
+    assert.equal(delivery.uncertainEffect, true);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test.test("A blocking handler cannot settle past the elapsed guard, even with a fixed wall clock", async (context) => {
+  const now = Date.now();
+  const fixture = await createDeliveryFixture(context, { clock: { now: () => now, monotonicNow: () => performance.now() } });
+
+  await fixture.createAction("slow", handler);
+  await fixture.createSchedule("slow", "slow", { policies: { retry: { attemptTimeoutMs: 40 } } });
+  await fixture.call("stepEngine", {}, { handlers: { save(envelope) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+    return accept(envelope);
+  } } });
+  const attempt = (await fixture.call("listAttempts")).items[0];
+
+  assert.equal(attempt.outcome, "uncertain");
+  assert.equal(attempt.effect, "possible");
+  assert.equal(attempt.receipt.receiptId, attempt.deliveryId);
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "held");
+});
+
+for (const boundary of ["cancel", "expiry", "budget", "takeover"]) {
+  test.test("An outstanding handler receipt races " + boundary, async (context) => {
+    let now = Date.now();
+    const fixture = await createDeliveryFixture(context, { clock: { now: () => now, monotonicNow: () => performance.now() } });
+    const submitted = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const policies = boundary === "budget" ? { retry: { retryDurationMs: 100 } } : boundary === "expiry" ? { maximumLatenessMs: 100 } : {};
+
+    await fixture.createAction("receiver", handler);
+    await fixture.createSchedule("reminder", "receiver", { time: { kind: "at", at: new Date(now).toISOString() }, policies });
+    const step = fixture.scheduler.execute("stepEngine", {}, fixture.context, { handlers: { save(envelope) {
+      submitted.resolve(envelope);
+      return pending.promise;
+    } } });
+    const envelope = await submitted.promise;
+
+    if (boundary === "cancel") await fixture.call("cancelSchedule", { scheduleId: "reminder", expectedControlRevision: "1", requestId: "cancel" });
+    if (boundary === "takeover") {
+      const successor = await openSqliteStore({ databaseFilePath: fixture.databaseFilePath });
+
+      await successor.acquireLease({ ownerId: "successor", now: new Date(now + 10001).toISOString() });
+      await successor.close();
+    }
+
+    now += 100;
+    pending.resolve(accept(envelope));
+    const result = await step;
+    const delivery = await fixture.call("getDelivery", { deliveryId: envelope.deliveryId });
+
+    if (boundary === "takeover") {
+      assert.equal(result.error.code, "ENGINE_BUSY");
+      assert.equal(result.error.details.ownershipLoss.reason, "ownerChanged");
+      assert.equal(delivery.state, "inFlight");
+      assert.equal(delivery.acceptanceReceipt, null);
+      return;
+    }
+
+    assert.equal(delivery.state, { cancel: "canceled", expiry: "expired", budget: "failed" }[boundary]);
+    assert.equal(delivery.acceptanceReceipt.receiptId, envelope.deliveryId);
+  });
+}
+
+test.test("CLI file-backed credentials block on invalid contents and use an atomic replacement on deliberate retry", async (context) => {
+  const requests = [];
+  const fixture = await createDeliveryFixture(context);
+  const endpoint = await createReceiver(context, requests);
+  const credentialFilePath = path.join(path.dirname(fixture.databaseFilePath), "credential");
+  const step = async () => {
+    const output = await util.promisify(childProcess.execFile)(process.execPath, [
+      "packages/cli/src/index.mjs", "engine", "step", "--instance", fixture.context.instanceManifestFilePath, "--credential-file", "key=" + credentialFilePath,
+    ]);
+
+    return JSON.parse(output.stdout);
+  };
+
+  await fixture.createAction("web", endpoint);
+  await fixture.createSchedule("web", "web");
+  fs.writeFileSync(credentialFilePath, "invalid token\n", { mode: 0o600 });
+  assert.equal((await step()).data.attemptsStarted, 1);
+  const delivery = (await fixture.call("listDeliveries")).items[0];
+
+  assert.equal(delivery.state, "blocked");
+  fs.writeFileSync(credentialFilePath + ".next", "replacement", { mode: 0o600 });
+  fs.renameSync(credentialFilePath + ".next", credentialFilePath);
+  assert.equal((await step()).data.attemptsStarted, 0);
+  await fixture.call("retryDelivery", { requestId: "repair", deliveryId: delivery.deliveryId, expectedDeliveryRevision: delivery.deliveryRevision });
+  await step();
+  assert.equal(requests[0].authorization, "Bearer replacement");
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "accepted");
+});
+
+function accept(envelope) {
+  return {
+    format: "agent-schedules/action-result", deliveryId: envelope.deliveryId, outcome: "accepted", effect: "accepted",
+    receipt: {
+      deliveryId: envelope.deliveryId, acceptanceBoundary: envelope.acceptanceBoundary,
+      receiverId: "test", receiptId: envelope.deliveryId, acceptedAt: new Date().toISOString(),
+    },
+  };
+}
+
+async function createReceiver(context, requests) {
+  const receiver = http.createServer(async (request, response) => {
+    const chunks = [];
+
+    for await (const chunk of request) chunks.push(chunk);
+    const envelope = JSON.parse(Buffer.concat(chunks));
+
+    requests.push({ envelope, authorization: request.headers.authorization });
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ attemptId: envelope.attemptId, result: accept(envelope) }));
+  });
+
+  receiver.listen(0, "127.0.0.1");
+  await events.once(receiver, "listening");
+  context.after(() => receiver.close());
+
+  return {
+    kind: "http", url: "http://127.0.0.1:" + receiver.address().port, allowInsecureLoopback: true, credentialRef: "key",
+    acceptanceBoundary: "endpointAccepted", replaySafety: { mode: "repeatSafe" },
+  };
+}
+
+async function waitUntil(predicate) {
+  const deadline = performance.now() + 4000;
+
+  while (!await predicate()) {
+    if (performance.now() > deadline) assert.fail("Timed out waiting for host progress");
+    await timers.setTimeout(10);
+  }
+}

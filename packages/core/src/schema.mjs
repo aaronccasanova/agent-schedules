@@ -219,6 +219,12 @@ const engineStatusSchema = createObjectSchema({
   status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'),
   leaseExpiresAt: nullableInstantSchema, lastHeartbeatAt: nullableInstantSchema, lastReconciliationAt: nullableInstantSchema,
   lastReconciliationOwnerEpoch: createNullableSchema(createReferenceSchema('Decimal')),
+  skippedBindings: {type: 'array', maxItems: 16, items: createObjectSchema({
+    ownerId: createReferenceSchema('ID'), ownerEpoch: createReferenceSchema('Decimal'),
+    actionId: createReferenceSchema('ID'), actionRevision: createReferenceSchema('Decimal'),
+    reason: {enum: ['missingHandler', 'missingCredentialProvider']},
+  })},
+  skippedBindingCount: integerSchema,
   activeAttemptCount: integerSchema, unresolvedDeliveryCount: integerSchema, unevaluatedScheduleCount: integerSchema,
   oldestUnevaluatedAt: nullableInstantSchema, nextEvaluationAt: nullableInstantSchema, observedAt: createReferenceSchema('Instant'),
 });
@@ -273,7 +279,7 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   OwnershipLoss: {
     ...createObjectSchema({
       reason: {enum: ['leaseExpired', 'ownerChanged', 'unknown']},
-      operation: createNullableSchema({enum: ['renewLease', 'dispatchCursor', 'checkInvocation', 'evaluation', 'admission', 'settlement', 'reconciliation']}),
+      operation: createNullableSchema({enum: ['renewLease', 'refreshBindings', 'dispatchCursor', 'checkInvocation', 'evaluation', 'admission', 'settlement', 'reconciliation']}),
       checkedAt: nullableInstantSchema, observedOwnerId: nullableIdSchema,
       observedOwnerEpoch: createNullableSchema(createReferenceSchema('Decimal')), leaseExpiresAt: nullableInstantSchema,
     }),

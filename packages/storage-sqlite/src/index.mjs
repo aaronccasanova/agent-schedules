@@ -298,7 +298,7 @@ function createStore(database, options) {
       return database.prepare(`SELECT count(*) AS count FROM records WHERE ${clauses.join(" AND ")}`).get(...parameters).count;
     },
     async getEngineMetrics(now) { return readEngineMetrics(database, now); },
-    async acquireLease({ ownerId, now, leaseMs = 10000, includeMetrics = true }) {
+    async acquireLease({ ownerId, now, leaseMs = 10000, includeMetrics = true, capabilities }) {
       return transact(database, options, "acquireLease", () => {
         const lease = readLease(database);
 
@@ -310,6 +310,7 @@ function createStore(database, options) {
           lastHeartbeatAt: now, leaseExpiresAt: addTime(now, leaseMs),
         };
 
+        Object.assign(nextLease, readBindingReport(database, nextLease, capabilities));
         writeLease(database, nextLease);
 
         return {
@@ -318,6 +319,16 @@ function createStore(database, options) {
           refreshUpperPosition: readUpperPosition(database, "schedules"),
           metrics: includeMetrics ? readEngineMetrics(database, now) : null,
         };
+      });
+    },
+    async refreshBindings(owner, now, capabilities) {
+      return transact(database, options, "refreshBindings", () => {
+        const lease = assertOwner(database, owner, now, "refreshBindings");
+        const report = readBindingReport(database, owner, capabilities);
+
+        writeLease(database, { ...lease, ...report });
+
+        return report;
       });
     },
     async renewLease(owner, now) {
@@ -440,6 +451,13 @@ function commitPlan(database, options, family, plan) {
     }
 
     if (plan.receipt) writeRecord(database, "receipts", plan.receipt.requestId, plan.receipt);
+
+    // Only changes to a pinned schedule or to outstanding work can change a host's requirements.
+    if (plan.changes?.schedules?.length || plan.changes?.deliveries?.some((delivery) => delivery.terminalAt || delivery._manualReady)) {
+      const lease = readLease(database);
+
+      if (lease.ownerId && !lease.bindingsDirty) writeLease(database, { ...lease, bindingsDirty: true });
+    }
 
     if (plan.reconciliation) {
       const lease = readLease(database);
@@ -575,6 +593,47 @@ function readLiveDeliveries(database, { scheduleId, unresolvedStates, afterPosit
 
 function readUpperPosition(database, collection) {
   return JSON.parse(database.prepare("SELECT body FROM counters WHERE id=1").get().body)[collection] ?? "0";
+}
+
+function readBindingReport(database, owner, capabilities) {
+  const skippedBindings = [];
+  const digest = crypto.createHash("sha256");
+  let skippedBindingCount = 0;
+
+  // Query immutable pinned revisions, never action heads. No payloads or credentials leave SQLite.
+  const requirements = database.prepare(`
+    SELECT DISTINCT json_extract(actions.body,'$.actionId') AS actionId,
+      json_extract(actions.body,'$.actionRevision') AS actionRevision,
+      json_extract(actions.body,'$.config.name') AS handler,
+      json_extract(actions.body,'$.config.credentialRef') AS credentialRef
+    FROM records AS schedules
+    JOIN records AS actions ON actions.collection='actions'
+      AND actions.id=json_extract(schedules.body,'$.action.actionId') || '@' || json_extract(schedules.body,'$.action.actionRevision')
+    WHERE schedules.collection='schedules' AND schedules.state='enabled'
+      AND (schedules.due_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM records AS deliveries WHERE deliveries.collection='deliveries'
+          AND deliveries.schedule_id=schedules.id AND deliveries.state IN ('waiting','inFlight','retrying','blocked','held')
+      ))
+      AND json_extract(actions.body,'$.config.kind') IN ('handler','http')
+    ORDER BY actionId,actionRevision`);
+
+  for (const requirement of requirements.iterate()) {
+    const reason = requirement.handler && !capabilities?.handlers.has(requirement.handler) ? "missingHandler"
+      : requirement.credentialRef && !capabilities?.credentialProviders.has(requirement.credentialRef) ? "missingCredentialProvider" : null;
+
+    if (!reason) continue;
+
+    const binding = {
+      ownerId: owner.ownerId, ownerEpoch: owner.ownerEpoch,
+      actionId: requirement.actionId, actionRevision: requirement.actionRevision, reason,
+    };
+
+    digest.update(JSON.stringify(binding));
+    skippedBindingCount += 1;
+    if (skippedBindings.length < 16) skippedBindings.push(binding);
+  }
+
+  return { skippedBindings, skippedBindingCount, bindingDigest: digest.digest("hex"), bindingsDirty: false };
 }
 
 function readEngineMetrics(database, now) {

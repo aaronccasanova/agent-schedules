@@ -6,9 +6,9 @@ import * as sqlite from "node:sqlite";
 import * as timers from "node:timers/promises";
 import * as url from "node:url";
 
-import { executeCommand } from "../../adapter-command/src/index.mjs";
 import { createSqliteStore, openSqliteStore, storageFormat } from "../../storage-sqlite/src/index.mjs";
 
+import { executeAction, snapshotRegistrations } from "./actions.mjs";
 import { addTime, assertDeadline, assertFits, buildResult, buildStoreCleanupFailure, createError, createId, createPlan, getNow, stripInternal } from "./common.mjs";
 import { startEngineSession } from "./engine.mjs";
 import { buildActionBinding, executeMutation, mutationOperations, prepareDefinitions, replayReceipt, requireRecord, resolveAction } from "./management.mjs";
@@ -28,17 +28,17 @@ const defaultScheduler = createScheduler();
 export const execute = defaultScheduler.execute;
 export const startEngine = defaultScheduler.startEngine;
 
-/** Inject clocks, effects, and faults for deterministic tests or an embedded host. */
+/** Inject clocks, command effects, and faults for deterministic tests. Register receivers per run. */
 export function createScheduler(options = {}) {
   const runtime = {
     clock: options.clock ?? { now: () => Date.now(), monotonicNow: () => performance.now() },
-    adapter: options.adapter ?? executeCommand, random: options.random ?? Math.random,
+    adapter: options.adapter, random: options.random ?? Math.random,
     resolveZonedSelections: options.resolveZonedSelections, fault: options.fault,
     yield: () => timers.setImmediate(), wait: options.wait ?? ((milliseconds) => timers.setTimeout(milliseconds)),
   };
 
   return {
-    async execute(operation, input = {}, context = {}) {
+    async execute(operation, input = {}, context = {}, hostOptions) {
       let store = null;
       let ownsStore = false;
       let instanceId = null;
@@ -64,6 +64,7 @@ export function createScheduler(options = {}) {
 
       async function executeOperation() {
         normalizedInput = validateInput(operation, input);
+        const stepRuntime = operation === "stepEngine" ? createHostRuntime(runtime, hostOptions) : null;
 
         const budgetMs = context.deadlineMs ?? (operation === "stepEngine" ? 60000 : 30000);
 
@@ -79,7 +80,7 @@ export function createScheduler(options = {}) {
         if (operation === "generateId") return buildResult(operation, normalizedInput, null, now, { id: createId() });
         if (operation === "getSchema") {
           const operations = Object.fromEntries((normalizedInput.operations ?? Object.keys(operationSchemas)).map((name) => [name, operationSchemas[name]]));
-          const data = { dialect: schemaDialect, operations, resources: resourceSchemas, storageDrivers: ["sqlite"], adapters: ["command"] };
+          const data = { dialect: schemaDialect, operations, resources: resourceSchemas, storageDrivers: ["sqlite"], adapters: ["command", "http", "handler"] };
 
           assertFits(data);
 
@@ -103,7 +104,7 @@ export function createScheduler(options = {}) {
 
           if (maximumAttempts > instance.settings.maxActiveAttempts) throw createError("INVALID_INPUT", "Step attempts exceed current instance concurrency.");
 
-          const engine = await startEngineSession(store, runtime, { maximumAttempts, deadlineAt, step: true });
+          const engine = await startEngineSession(store, stepRuntime, { maximumAttempts, deadlineAt, step: true });
 
           return await engine.completion;
         }
@@ -118,13 +119,14 @@ export function createScheduler(options = {}) {
         return result;
       }
     },
-    async startEngine(context, input = {}) {
+    async startEngine(context, input = {}, hostOptions) {
       validateInput("runEngine", input);
 
+      const hostRuntime = createHostRuntime(runtime, hostOptions);
       const opened = await openContext(context, runtime);
 
       try {
-        return await startEngineSession(opened.store, runtime, { onClose: opened.ownsStore ? () => opened.store.close() : null });
+        return await startEngineSession(opened.store, hostRuntime, { onClose: opened.ownsStore ? () => opened.store.close() : null });
       } catch (error) {
         if (opened.ownsStore) {
           // Cleanup cannot replace the startup invocation's acquisition evidence.
@@ -133,6 +135,23 @@ export function createScheduler(options = {}) {
 
         throw error;
       }
+    },
+  };
+}
+
+function createHostRuntime(runtime, options = {}) {
+  const registrations = snapshotRegistrations(options);
+
+  if (options.onSkippedBindingsChange !== undefined && typeof options.onSkippedBindingsChange !== "function") {
+    throw createError("INVALID_INPUT", "The binding change observer must be a function.");
+  }
+
+  return {
+    ...runtime, registrations, onSkippedBindingsChange: options.onSkippedBindingsChange,
+    adapter(config, envelope, context) {
+      if (config.kind === "command" && runtime.adapter) return runtime.adapter(config, envelope, context);
+
+      return executeAction(config, envelope, context, registrations);
     },
   };
 }
@@ -338,7 +357,7 @@ function getBuildData() {
 
   database.close();
 
-  return { sourceCommit: metadata.sourceCommit, dirty: metadata.dirty, contractDigest: metadata.contractDigest, storageFormats: [storageFormat], adapters: ["command"], runtime: { nodeVersion: process.version, sqliteVersion, temporalAvailable: typeof Temporal !== "undefined" }, timeZoneDataVersion: process.versions.tz ?? null };
+  return { sourceCommit: metadata.sourceCommit, dirty: metadata.dirty, contractDigest: metadata.contractDigest, storageFormats: [storageFormat], adapters: ["command", "http", "handler"], runtime: { nodeVersion: process.version, sqliteVersion, temporalAvailable: typeof Temporal !== "undefined" }, timeZoneDataVersion: process.versions.tz ?? null };
 }
 
 export const getBuild = (input, context) => execute("getBuild", input, context);
@@ -369,7 +388,7 @@ export const getAttempt = (input, context) => execute("getAttempt", input, conte
 export const listAttempts = (input, context) => execute("listAttempts", input, context);
 export const getMutationStatus = (input, context) => execute("getMutationStatus", input, context);
 export const getEngineStatus = (input, context) => execute("getEngineStatus", input, context);
-export const stepEngine = (input, context) => execute("stepEngine", input, context);
+export const stepEngine = (input, context, options) => execute("stepEngine", input, context, options);
 export const validateDefinitions = (input, context) => execute("validateDefinitions", input, context);
 export const applyDefinitions = (input, context) => execute("applyDefinitions", input, context);
 export const pruneHistory = (input, context) => execute("pruneHistory", input, context);

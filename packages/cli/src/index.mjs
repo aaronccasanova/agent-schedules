@@ -39,15 +39,22 @@ export async function main(arguments_ = process.argv.slice(2)) {
 
     if (parsed.deadlineMs !== undefined) context.deadlineMs = Number(parsed.deadlineMs);
 
+    if (parsed.credentialProviders && !["stepEngine", "runEngine"].includes(operation)) throw createInputError("Credential files require an engine run or step.");
+
+    const hostOptions = {
+      credentialProviders: parsed.credentialProviders,
+      onSkippedBindingsChange: (report) => process.stderr.write(JSON.stringify(report) + "\n"),
+    };
+
     if (operation !== "runEngine") {
-      const result = await execute(operation, input, context);
+      const result = await execute(operation, input, context, hostOptions);
 
       writeResult(result);
 
       return getExitCode(result);
     }
 
-    const engine = await startEngine(context, input);
+    const engine = await startEngine(context, input, hostOptions);
     let signalCode = null;
     const stopForInterrupt = () => { signalCode ??= 130; void engine.stop(); };
     const stopForTermination = () => { signalCode ??= 143; void engine.stop(); };
@@ -97,6 +104,22 @@ function parseArguments(arguments_) {
       continue;
     }
 
+    if (argument === "--credential-file") {
+      const mapping = arguments_[++index] ?? "";
+      const separator = mapping.indexOf("=");
+      const reference = mapping.slice(0, separator);
+      const filePath = mapping.slice(separator + 1);
+
+      parsed.credentialProviders ??= Object.create(null);
+
+      if (separator <= 0 || !path.isAbsolute(filePath) || Object.hasOwn(parsed.credentialProviders, reference)) {
+        throw createInputError("Use a unique credential reference and an absolute file path.");
+      }
+
+      parsed.credentialProviders[reference] = () => readCredential(filePath);
+      continue;
+    }
+
     const name = names[argument];
 
     if (!name || parsed[name] !== undefined || index + 1 >= arguments_.length) throw createInputError("Unknown, repeated, or incomplete flag.");
@@ -107,6 +130,35 @@ function parseArguments(arguments_) {
   parsed.command = commandParts.join(" ");
 
   return parsed;
+}
+
+async function readCredential(filePath) {
+  let handle;
+
+  try {
+    handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+
+    if (!(await handle.stat()).isFile()) return null;
+
+    const content = Buffer.alloc(4097);
+    let size = 0;
+
+    while (size < content.length) {
+      const read = await handle.read(content, size, content.length - size, null);
+
+      if (!read.bytesRead) break;
+
+      size += read.bytesRead;
+    }
+
+    if (size > 4096) return null;
+
+    return content.subarray(0, size).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle?.close();
+  }
 }
 
 function readInput(input) {
@@ -151,6 +203,7 @@ function renderHelp() {
   return [
     "Agent Schedules", "", "Usage: agent-schedules <command> [--instance /absolute/manifest.json] [--input JSON|@/absolute/input.json|-] [--deadline-ms N]", "",
     ...Object.entries(commands).map(([command, operation]) => `  ${command.padEnd(23)} ${operation}`), "",
+    "Engine run and step accept repeatable --credential-file ref=/absolute/path for HTTP bearer tokens.",
     "Every command accepts its full typed input through --input. Use schema to inspect JSON Schema 2020-12 inputs and results.",
     "Instance selection: --instance, then AGENT_SCHEDULES_INSTANCE. Mutations require requestId. No shell profiles or services are installed.",
   ].join("\n");
