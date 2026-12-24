@@ -184,7 +184,11 @@ function createStore(database, options) {
       database.close();
     },
     watchChanges(wake) {
-      changeListeners.add(wake);
+      const notify = () => {
+        try { wake(); } catch {}
+      };
+
+      changeListeners.add(notify);
 
       // A WAL write can be observed before COMMIT becomes visible. Watch a
       // distinct post-commit hint instead. No scheduler state lives in it.
@@ -193,8 +197,10 @@ function createStore(database, options) {
 
       try {
         if (!fs.existsSync(changeFilePath)) fs.closeSync(fs.openSync(changeFilePath, "wx", 0o600));
-        if (fs.lstatSync(changeFilePath).isFile()) {
-          watcher = fs.watch(changeFilePath, wake);
+        const status = fs.lstatSync(changeFilePath);
+
+        if (status.isFile() && status.nlink === 1 && status.size === 0) {
+          watcher = fs.watch(changeFilePath, notify);
           watcher.on("error", () => watcher.close());
         }
       } catch {
@@ -202,7 +208,7 @@ function createStore(database, options) {
       }
 
       return () => {
-        changeListeners.delete(wake);
+        changeListeners.delete(notify);
         watcher?.close();
       };
     },
@@ -420,7 +426,8 @@ function createStore(database, options) {
       const commit = commitPlan(database, options, "management", plan);
 
       if (commit.committed) {
-        for (const wake of changeListeners) wake();
+        for (const notify of changeListeners) notify();
+
         signalChange(options.databaseFilePath);
       }
 
@@ -443,7 +450,7 @@ function signalChange(databaseFilePath) {
     descriptor = fs.openSync(`${databaseFilePath}.change`, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const status = fs.fstatSync(descriptor);
 
-    if (!status.isFile() || status.nlink !== 1) return;
+    if (!status.isFile() || status.nlink !== 1 || status.size !== 0) return;
 
     const now = new Date();
 

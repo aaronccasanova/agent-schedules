@@ -328,6 +328,27 @@ for (const clockSource of ["utc", "monotonic"]) {
   });
 }
 
+test.test("a conflicting change file and a broken listener cannot alter the committed result", async (context) => {
+  const fixture = await createFixture(context);
+  const changeFilePath = `${fixture.store.databaseFilePath}.change`;
+  const existingTime = new Date("2000-01-01T00:00:00Z");
+
+  fs.writeFileSync(changeFilePath, "unrelated");
+  fs.utimesSync(changeFilePath, existingTime, existingTime);
+
+  const stopWatching = fixture.store.watchChanges(() => { throw new Error("Test notification failure"); });
+
+  try {
+    const schedule = await fixture.createSchedule("saved");
+
+    assert.equal(schedule.scheduleId, "saved");
+    assert.equal(fs.statSync(changeFilePath).mtimeMs, existingTime.getTime());
+    assert.equal(fs.readFileSync(changeFilePath, "utf8"), "unrelated");
+  } finally {
+    stopWatching();
+  }
+});
+
 async function createFixture(context, settings = {}) {
   const instanceDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-idle-"));
   const manifestFilePath = path.join(instanceDirPath, "manifest.json");
