@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as sqlite from "node:sqlite";
 
-export const storageFormat = "agent-schedules/sqlite-4";
+export const storageFormat = "agent-schedules/sqlite-5";
 
 const sqliteBusy = 5;
 const busyTimeoutMs = 100;

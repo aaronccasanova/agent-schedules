@@ -254,7 +254,10 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             if (admission.delivery.retryDeadlineAt) deliveryWakeAt = Math.min(deliveryWakeAt, Date.parse(admission.delivery.retryDeadlineAt));
 
             const controller = new AbortController();
-            const invocation = { controller, reservation, admittedMonotonicAt, promise: null };
+            const invocation = {
+              controller, reservation, admittedMonotonicAt, promise: null,
+              transmissionStarted: admission.action.config.kind === "http" ? false : undefined,
+            };
 
             active.set(admission.attempt.attemptId, invocation);
             invocation.promise = invokeDelivery(admission, invocation).finally(() => {
@@ -377,9 +380,15 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         abandonInvocation(invocation);
         active.delete(attempt.attemptId);
       }
-      if (step) uncertainAttemptIds.add(attempt.attemptId);
+      // Only the live sender can establish that it never queued any request bytes.
+      const beforeTransmission = invocation?.transmissionStarted === false;
+      const evidence = beforeTransmission
+        ? { outcome: "temporaryFailure", effect: "none", code: "HTTP_PRE_SEND_TIMEOUT" }
+        : { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement." };
 
-      if (await settleEvidence(store, owner, attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement.", receipt: null }, runtime, now)) attemptsSettled += 1;
+      if (step && !beforeTransmission) uncertainAttemptIds.add(attempt.attemptId);
+
+      if (await settleEvidence(store, owner, attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
     }
 
     return { utcDeadline, elapsedDeadline };
@@ -407,6 +416,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           signal: invocation.controller.signal, now: runtime.clock.now, monotonicNow: runtime.clock.monotonicNow,
           attemptTimeoutMs: admission.delivery.policies.retry.attemptTimeoutMs, admittedMonotonicAt: invocation.admittedMonotonicAt,
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
+          onTransmission() { invocation.transmissionStarted = true; },
           async checkInvocation() {
             if (released || failure || invocation.controller.signal.aborted) return false;
 
@@ -429,7 +439,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       const now = getNow(runtime.clock);
       const elapsed = runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= admission.delivery.policies.retry.attemptTimeoutMs;
 
-      if ((now >= admission.attempt.deadlineAt || elapsed) && evidence.outcome !== "canceledBeforeInvocation") {
+      if ((now >= admission.attempt.deadlineAt || elapsed) && evidence.outcome !== "canceledBeforeInvocation"
+        && invocation.transmissionStarted !== false) {
         evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation result was observed after its deadline." };
       }
 

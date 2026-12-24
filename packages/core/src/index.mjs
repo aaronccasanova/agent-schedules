@@ -17,7 +17,8 @@ import { listSelections } from "./recurrence.mjs";
 import { operationSchemas, resourceSchemas, schemaDialect } from "./schema.mjs";
 import { fingerprint, normalizeDefinition, normalizeSettings, parseJson, validateInput } from "./validation.mjs";
 
-export { parseJson } from "./validation.mjs";
+export { validateActionResult, parseHttpAcknowledgment } from "./action-result.mjs";
+export { parseJson, validateResource } from "./validation.mjs";
 export { operationSchemas, resourceSchemas } from "./schema.mjs";
 export { buildCommandEnvelope } from "./engine.mjs";
 
