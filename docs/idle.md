@@ -14,6 +14,19 @@ The engine computes the earliest delivery deadline during a complete recovery sw
 
 Active attempts, due schedules, binding changes, dispatch eligibility, and lease renewal still get checked independently. Startup and changes can still require a pass over unresolved work. A queue with due but paused or otherwise ineligible entries can still require an ordered scan.
 
+### Measuring a deferred queue
+
+Run `node scripts/measure-deferred-retries.mjs`. For a comparison, copy [the same script](../scripts/measure-deferred-retries.mjs) into the baseline checkout's `scripts` directory. A child process creates 500 one-time schedules and returns `busy` once for each with a five-minute backoff. A fresh engine starts on the same database. The script verifies the future retry times and unchanged attempt count before and after sampling.
+
+On an Apple M1 Max running macOS arm64, Node 26.15.0, and SQLite 3.54.1, the two consecutive ten-second samples after a 2.5-second warmup measured the following percentages of one CPU core.
+
+| Source | First sample | Second sample |
+| --- | ---: | ---: |
+| `f5bc0ce` | 1.423% | 2.048% |
+| `73f9d69` | 0.286% | 0.245% |
+
+These samples cover waiting between attempts. They exclude startup, seeding, and dispatch throughput.
+
 ## CPU use
 
 Run `node scripts/measure-idle.mjs` in an isolated checkout. For the baseline, copy the same script into the baseline checkout's `scripts` directory. It creates and removes temporary SQLite instances and injects a successful command stub. A controlled clock advances a one-minute interval by one minute per bounded step, then cancels the schedule. The empty case skips scheduling. The script checks the actual accepted delivery and settled attempt counts, starts a second scheduler on the real clock, and verifies no unresolved deliveries, active attempts, or next evaluation.
