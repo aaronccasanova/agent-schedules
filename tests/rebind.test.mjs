@@ -455,6 +455,26 @@ test.test("the write transaction compares failed revisions even when schedule an
   assert.equal((await fixture.preview(rebind)).affectedFailures[0].deliveryRevision, "9007199254740993");
 });
 
+test.test("rebind snapshots the reviewed destination before a caller can edit it during storage reads", async (context) => {
+  const fixture = await createFixture(context);
+  const destination = { recipient: { session: "reviewed" } };
+  const input = { requestId: "switch", document: buildDocument({ ...rebind, destination }) };
+  const originalInput = structuredClone(input);
+
+  await fixture.createSchedule(hourly);
+
+  const pending = fixture.execute("applyDefinitions", input);
+
+  destination.recipient.session = "changed";
+
+  const result = await pending;
+
+  assert.equal(result.ok, true);
+  assert.equal(result.data.schedules[0].definition.destination.recipient.session, "reviewed");
+  assert.deepEqual(await fixture.execute("applyDefinitions", originalInput), { ...result, replayed: true });
+  assert.equal((await fixture.execute("applyDefinitions", input)).error.code, "REQUEST_CONFLICT");
+});
+
 test.test("rebind rejects ambiguous or unrelated edits before reserving a request", async (context) => {
   const fixture = await createFixture(context);
 

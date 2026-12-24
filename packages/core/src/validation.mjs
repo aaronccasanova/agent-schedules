@@ -261,7 +261,14 @@ export function createValidationError(code, message) {
 }
 
 function validateSchemaValue(schema, value, normalize) {
-  if (schema?.['x-maxJsonBytes']) assertByteLimit(canonicalize(value), schema['x-maxJsonBytes']);
+  if (schema?.['x-maxJsonBytes']) {
+    const json = canonicalize(value);
+
+    assertByteLimit(json, schema['x-maxJsonBytes']);
+
+    // Bind opaque input to the same JSON used by the receipt, even if the caller edits it during I/O.
+    if (normalize && schema['x-jsonValue']) return JSON.parse(json);
+  }
 
   if (schema === true) return value;
   if (schema === false) throw createValidationError('INVALID_INPUT', 'Value is not allowed.');
