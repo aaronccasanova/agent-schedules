@@ -12,7 +12,22 @@ When all retries are in backoff, SQLite checks the existing `schedules_due` inde
 
 The engine computes the earliest delivery deadline during a complete recovery sweep. It can reuse that result until the deadline, a backward clock change, or a change to stored work. SQLite pairs `PRAGMA data_version` for commits from other connections with a local revision for work writes on the same connection. Lease renewals leave the local revision alone. The engine reads the version before the first page so a write behind the cursor invalidates the sweep even if the notification is lost. A new owner always starts with a fresh sweep. Drivers without a recovery version continue to read each page.
 
-Active attempts, due schedules, binding changes, dispatch eligibility, and lease renewal still get checked independently. Startup and changes can still require a pass over unresolved work. A queue with due but paused or otherwise ineligible entries can still require an ordered scan.
+### Paused work
+
+The sweep also records whether any unpaused delivery is due or has a readiness grant. When none qualify, a foreground owner at the start of the queue can skip another dispatch scan until the recovery result changes. This includes a mix of paused work and future retries. The engine checks the work version again after schedule evaluation and before sleeping. A change during those reads prompts another check even if the filesystem hint is lost. A later missed hint still relies on periodic reconciliation.
+
+The first pass, bounded steps, and scans already in progress keep their ordinary order. An unpaused due or signaled delivery still triggers ordinary checks for missing capabilities, pacing, capacity, and overlap. Active attempts, due schedules, binding changes, and lease renewal still get checked independently.
+
+To isolate paused work, seed one-second intervals with `catchUp: all` and `overlap: bufferAll`. Advance a controlled clock by 500 seconds for one schedule or 1,000 seconds for five schedules. Materialize the backlog with an empty dispatch selection during setup, as in the [paused queue tests](../tests/engine-idle.test.mjs), then pause every schedule. Start a fresh foreground process with ordinary SQLite selection and the real clock. Verify all deliveries are due and waiting, every schedule is paused, and no attempts exist before and after measurement.
+
+The two queue sizes ran concurrently in separate processes on an Apple M1 Max with macOS arm64, Node 26.15.0, and SQLite 3.54.1. Each process measured its own CPU time as a percentage of one core over two consecutive ten-second samples after a 2.5-second warmup.
+
+| Due deliveries on paused schedules | Before, `56c9140` | With paused queue checks |
+| ---: | --- | --- |
+| 500 | 1.700%, 1.653% | 0.147%, 0.212% |
+| 5,000 | 21.178%, 21.484% | 0.101%, 0.244% |
+
+These measurements exclude startup and resume. They do not estimate CPU for a queue of unpaused deliveries that lack a handler or are waiting for capacity.
 
 ### Measuring a deferred queue
 

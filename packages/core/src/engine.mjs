@@ -41,6 +41,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   let recoveryPosition = "0";
   let recoveryVersion;
   let recoveryObservedAt;
+  let hasDueDelivery = false;
   let deliveryWakeAt = Infinity;
   let dispatchWakeAt = Infinity;
   const blockedScheduleIds = new Set();
@@ -155,14 +156,18 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         if (now < recoveryObservedAt) recoveryVersion = undefined;
         recoveryObservedAt = now;
 
-        if (version == null || version !== recoveryVersion || Date.parse(now) >= deliveryWakeAt) {
+        const reuseRecovery = version != null && version === recoveryVersion && Date.parse(now) < deliveryWakeAt;
+
+        if (!reuseRecovery) {
           if (recoveryPosition === "0") {
             recoveryVersion = version;
+            hasDueDelivery = false;
             deliveryWakeAt = Infinity;
           }
 
           const recovery = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
 
+          hasDueDelivery ||= recovery.hasDueDelivery;
           deliveryWakeAt = Math.min(deliveryWakeAt, recovery.nextWakeAt);
           recoveryPosition = recovery.nextPosition;
         }
@@ -210,7 +215,14 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             }
           }
 
-          let eligible = await store.getEligibleDeliveries({ now, afterQueuePosition: dispatchPosition, limit: instance.settings.admissionBatchSize });
+          // Before the next recovery deadline, only a write can add a due
+          // candidate. Evaluation itself may have just materialized work.
+          const skipDispatch = !step && reuseRecovery && !hasDueDelivery && dispatchPosition === "0"
+            && await store.getRecoveryVersion() === recoveryVersion;
+
+          let eligible = skipDispatch ? [] : await store.getEligibleDeliveries({
+            now, afterQueuePosition: dispatchPosition, limit: instance.settings.admissionBatchSize,
+          });
 
           if (!eligible.length && !dispatchWrapped) {
             dispatchPosition = "0";
@@ -313,6 +325,13 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         // Finished one complete sweep. A full skipped page alone must never
         // restart it. Only new work, a deadline, or reconciliation can do so.
         const nextEvaluationAt = stopRequested || step ? null : await store.getNextEvaluationAt(now);
+
+        // A new schedule may already be due, so the next future evaluation
+        // time alone cannot tell us whether it is safe to sleep.
+        if (!step && !stopRequested && reuseRecovery && await store.getRecoveryVersion() !== recoveryVersion) {
+          wakePending = true;
+        }
+
         const utcDeadline = Math.min(attempts.utcDeadline, nextEvaluationAt ? Date.parse(nextEvaluationAt) : Infinity, deliveryWakeAt, dispatchWakeAt);
         const elapsedDeadline = Math.min(attempts.elapsedDeadline, deadlineAt, stopDeadline, heartbeatAt + 2000);
 
@@ -586,13 +605,19 @@ function getOwnershipLoss(error, owner) {
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
   const deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
   let nextWakeAt = Infinity;
+  let hasDueDelivery = false;
 
   for (const delivery of deliveries) {
     const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
     if (schedule.state === "paused") continue;
 
-    const retryAt = ["waiting", "retrying"].includes(delivery.state) ? delivery.nextAttemptAt : null;
+    const queued = delivery.state === "waiting" || delivery.state === "retrying";
+    const retryAt = queued ? delivery.nextAttemptAt : null;
+
+    // Pacing, concurrency and host availability can change without a write.
+    // Leave every due or signaled candidate to the ordinary admission checks.
+    if (queued && (!retryAt || retryAt <= now || delivery.readyAttemptId)) hasDueDelivery = true;
 
     for (const deadline of [retryAt, delivery.expiresAt, delivery.retryDeadlineAt, getReplaySafetyDeadline(delivery)]) {
       if (deadline && deadline > now) nextWakeAt = Math.min(nextWakeAt, Date.parse(deadline));
@@ -624,6 +649,7 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
 
   return {
     nextPosition: deliveries.length === instance.settings.admissionBatchSize ? deliveries.at(-1).position : "0",
+    hasDueDelivery,
     nextWakeAt,
   };
 }

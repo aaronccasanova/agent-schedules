@@ -275,6 +275,87 @@ test.test("full skipped pages drain once, a step returns, and healthy work wakes
   assert.equal(await healthy.promise, "healthy");
 });
 
+for (const connection of ["same", "separate"]) {
+  test.test(`a cached paused queue notices an unsignaled resume during evaluation on the ${connection} connection`, { timeout: 3000 }, async (context) => {
+    const fixture = await createFixture(context, { admissionBatchSize: 1 });
+    const baseTime = Date.now();
+    let elapsedMs = 0;
+    const clock = { now: () => baseTime + elapsedMs, monotonicNow: () => elapsedMs };
+    const scheduler = createScheduler({ clock, random: () => 1, adapter: () => ({ outcome: "busy", effect: "none" }) });
+    const materializer = Object.create(fixture.store);
+    const time = { kind: "at", at: new Date(baseTime).toISOString() };
+
+    materializer.getEligibleDeliveries = async () => [];
+    await fixture.createSchedule("first", { time });
+    await fixture.createSchedule("target", { time, policies: { maximumLatenessMs: 2250 } });
+
+    const prepared = await scheduler.execute("stepEngine", {}, materializer);
+
+    assert.equal(prepared.data.engine.unresolvedDeliveryCount, 2);
+    for (const scheduleId of ["first", "target"]) {
+      await fixture.call("pauseSchedule", { requestId: `pause-${scheduleId}`, scheduleId, expectedControlRevision: "1" });
+    }
+
+    // A live sibling in backoff should not force repeated paused queue scans.
+    await fixture.createSchedule("later", { time, policies: { retry: { initialBackoffMs: 60000 } } });
+    const deferred = await scheduler.execute("stepEngine", {}, fixture.store);
+
+    assert.equal(deferred.data.attemptsSettled, 1);
+
+    const observedStore = Object.create(fixture.store);
+    const client = connection === "same" ? fixture.store : { instanceManifestFilePath: fixture.manifestFilePath };
+    const candidateReads = [];
+    const effects = [];
+    const done = Promise.withResolvers();
+    let resumed = false;
+
+    observedStore.watchChanges = undefined;
+    observedStore.getEligibleDeliveries = (selection) => {
+      candidateReads.push(elapsedMs);
+
+      return fixture.store.getEligibleDeliveries(selection);
+    };
+    observedStore.getDueSchedules = async (selection) => {
+      const dueSchedules = await fixture.store.getDueSchedules(selection);
+
+      if (resumed || elapsedMs < 2000) return dueSchedules;
+
+      resumed = true;
+      const resume = await scheduler.execute("resumeSchedule", {
+        requestId: "resume", scheduleId: "target", expectedControlRevision: "2",
+      }, client);
+
+      assert.ok(resume.ok, JSON.stringify(resume.error));
+
+      return dueSchedules;
+    };
+
+    const engine = await fixture.start({
+      clock,
+      adapter(config, envelope) {
+        effects.push({ scheduleId: envelope.scheduleId, elapsedMs });
+        done.resolve();
+
+        return accepted;
+      },
+      async wait(milliseconds) {
+        if (elapsedMs >= 3000) done.resolve();
+        else elapsedMs += milliseconds;
+
+        await timers.setImmediate();
+      },
+    }, observedStore);
+
+    await Promise.race([done.promise, engine.completion]);
+    const completion = await engine.stop();
+
+    assert.ok(completion.ok, JSON.stringify(completion.error));
+    assert.ok(candidateReads.includes(0));
+    assert.ok(!candidateReads.includes(1000));
+    assert.deepEqual(effects, [{ scheduleId: "target", elapsedMs: 2000 }]);
+  });
+}
+
 test.test("deferred retries reuse a complete recovery sweep across renewal until fallback", { timeout: 3000 }, async (context) => {
   const fixture = await createFixture(context, { admissionBatchSize: 2 });
   const baseTime = Date.now();
