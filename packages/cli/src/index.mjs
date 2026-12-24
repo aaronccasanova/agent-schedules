@@ -140,7 +140,8 @@ async function readCredential(filePath) {
 
     if (!(await handle.stat()).isFile()) return null;
 
-    const content = Buffer.alloc(4097);
+    // Allow a full token and CRLF, then probe one more byte to reject a truncated prefix.
+    const content = Buffer.alloc(4_096 + 2 + 1);
     let size = 0;
 
     while (size < content.length) {
@@ -151,9 +152,9 @@ async function readCredential(filePath) {
       size += read.bytesRead;
     }
 
-    if (size > 4096) return null;
+    if (size === content.length) return null;
 
-    return content.subarray(0, size).toString("utf8");
+    return content.subarray(0, size).toString("utf8").replace(/\r?\n$/, "");
   } catch {
     return null;
   } finally {

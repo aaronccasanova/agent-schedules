@@ -88,7 +88,7 @@ The engine opens a fresh connection per attempt and sends one JSON POST after th
 
 Omit `credentialRef` for an unauthenticated request. Otherwise the matching provider runs on every attempt. Return a bearer token of 1-4,096 ASCII characters using letters, digits, `-`, `.`, `_`, `~`, `+`, or `/`, with optional trailing `=` padding. The action adds the `Bearer` prefix. Scope tokens to the intended receiver. Return `null` for a configuration error. Throw for a transient lookup failure.
 
-For CLI engines, bind an absolute file path for each reference. Repeat the flag for multiple bindings. The file must contain the exact token without a trailing newline.
+For CLI engines, bind an absolute file path for each reference. Repeat the flag for multiple bindings. The file can end immediately after the token or with one LF or CRLF line ending. Spaces, tabs, a lone CR, and extra lines are invalid. This allowance applies only to CLI files. A host provider must return the token itself.
 
 ```sh
 agent-schedules engine run --instance /absolute/state/instance.json --credential-file publisher=/absolute/credentials/publisher

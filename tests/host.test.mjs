@@ -410,6 +410,61 @@ for (const boundary of ["cancel", "expiry", "budget", "takeover"]) {
   });
 }
 
+test.test("CLI credential files allow one LF or CRLF after a complete bearer token", async (context) => {
+  const maximumToken = "x".repeat(4_096);
+  const files = [
+    ["raw", "fixture-token", "fixture-token"],
+    ["lf", "fixture-token\n", "fixture-token"],
+    ["crlf", "fixture-token\r\n", "fixture-token"],
+    ["maximum", maximumToken + "\r\n", maximumToken],
+    ["empty", "\n"],
+    ["carriage", "fixture-token\r"],
+    ["multiple", "fixture-token\n\n"],
+    ["multiple-crlf", "fixture-token\r\n\r\n"],
+    ["leading", " fixture-token\n"],
+    ["trailing", "fixture-token \r\n"],
+    ["tab", "fixture-token\t"],
+    ["embedded", "fixture\ntoken"],
+    ["oversize", maximumToken + "x\n"],
+    ["extra-byte", maximumToken + "\r\nx"],
+  ];
+  const fixture = await createDeliveryFixture(context, { settings: { maxActiveAttempts: files.length } });
+  const requests = [];
+  const endpoint = await createReceiver(context, requests);
+  const credentials = [];
+
+  for (const [name, content] of files) {
+    const credentialFilePath = path.join(path.dirname(fixture.databaseFilePath), name);
+
+    fs.writeFileSync(credentialFilePath, content, { mode: 0o600 });
+    credentials.push("--credential-file", name + "=" + credentialFilePath);
+    await fixture.createAction(name, { ...endpoint, credentialRef: name });
+    await fixture.createSchedule(name, name);
+  }
+
+  const output = await util.promisify(childProcess.execFile)(process.execPath, [
+    "packages/cli/src/index.mjs", "engine", "step", "--instance", fixture.context.instanceManifestFilePath,
+    "--input", JSON.stringify({ maxAttempts: files.length }), ...credentials,
+  ]);
+
+  assert.equal(JSON.parse(output.stdout).data.attemptsSettled, files.length);
+  assert.equal(requests.length, files.filter(([, , token]) => token).length);
+
+  for (const [name, , token] of files) {
+    const [attempt] = (await fixture.call("listAttempts", { scheduleId: name })).items;
+    const request = requests.find(({ envelope }) => envelope.scheduleId === name);
+
+    if (token) {
+      assert.equal(attempt.outcome, "accepted", name);
+      assert.equal(request.authorization, "Bearer " + token, name);
+    } else {
+      assert.equal(attempt.code, "HTTP_CREDENTIAL_INVALID", name);
+      assert.equal(attempt.effect, "none", name);
+      assert.equal(request, undefined, name);
+    }
+  }
+});
+
 test.test("CLI file-backed credentials block on invalid contents and use an atomic replacement on deliberate retry", async (context) => {
   const requests = [];
   const fixture = await createDeliveryFixture(context);
