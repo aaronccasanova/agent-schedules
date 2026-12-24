@@ -364,7 +364,20 @@ test.test("recovery and live pages use ordered index searches for the actual dri
   assertOrderedSearch("attempts_active_position");
   await store.getRecoveryDeliveries({ afterPosition: "10" });
   assertOrderedSearch("deliveries_live_position");
-  await store.getEligibleDeliveries({ now: new Date(baseTime).toISOString() });
+
+  const candidate = {
+    deliveryId: "retry", scheduleId: "reminder", position: "1", queuePosition: "1",
+    state: "retrying", nextAttemptAt: new Date(baseTime + 1000).toISOString(), lastAttemptId: "busy",
+  };
+
+  await store.commitManagement({ changes: { deliveries: [candidate] } });
+  assert.deepEqual(await store.getEligibleDeliveries({ now: new Date(baseTime).toISOString() }), []);
+  assertOrderedSearch("schedules_due", 2);
+
+  await store.commitManagement({ changes: { deliveries: [{ ...candidate, readyAttemptId: "busy" }] } });
+  const ready = await store.getEligibleDeliveries({ now: new Date(baseTime).toISOString() });
+
+  assert.deepEqual(ready.map((delivery) => delivery.deliveryId), ["retry"]);
   assertOrderedSearch("deliveries_queue");
 
   for (const scheduleId of [undefined, "target"]) {

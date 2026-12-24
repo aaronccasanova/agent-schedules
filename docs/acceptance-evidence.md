@@ -227,7 +227,7 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 | AS-038 | Readiness | [Readiness](../tests/readiness.test.mjs), [ordered discovery](../tests/history-pagination.test.mjs) and [idle tests](../tests/engine-idle.test.mjs) pass, including restart, pending signals, concurrency, fallback and cross-process wakeups. | Live traversal permits state changes behind its cursor. |
 | AS-039 | Binding changes | [Rebind tests](../tests/rebind.test.mjs) pass for progress, races, bounded failure review, exact authorization, atomic rejection and replay. | A full authorization must fit the documented bounds. |
 | AS-040 | Adoption | [Source and damage checks](../tests/adoption.test.mjs) and the previous-engine comparison pass. | Offline only. Integrity checks cannot detect arbitrary application-level corruption. |
-| AS-041 | Idle work | [Measurements and plan checks](idle.md) pass on the recorded host. | No cross-platform timing or suspension guarantee. |
+| AS-041 | Idle work | [Measurements](idle.md), [indexed due and readiness queries](../tests/history-pagination.test.mjs), and [deferred retry, renewal, and missed resume checks](../tests/engine-idle.test.mjs). | No cross-platform timing or suspension guarantee. |
 | AS-042 | Durable handoffs | [Crash matrix](../tests/durable-handoffs.test.mjs) passes all 16 combinations of two actions, two boundaries and four kill points, plus reconnect and gap checks. The separate SDK trial passed. | No model inference or real harness activation. |
 
 ## Open alignment and next validation
