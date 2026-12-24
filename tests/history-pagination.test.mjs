@@ -293,3 +293,96 @@ async function createFixture(context) {
 
   return fixture;
 }
+
+test.test("unresolved discovery scopes the upper bound and candidates before applying other filters", async (context) => {
+  const fixture = await createFixture(context);
+
+  await fixture.produceHistory("background", 100);
+  await fixture.produceHistory("target", 4);
+  await fixture.produceHistory("other", 3);
+
+  const store = await fixture.openStore();
+  const recent = await store.scanRecords("deliveries", { afterPosition: "100" });
+  const deliveries = recent.map((delivery, index) => ({
+    ...delivery,
+    state: ["waiting", "retrying", "held", "accepted", "retrying", "blocked", "accepted"][index],
+  }));
+
+  await store.commitManagement({ changes: { deliveries } });
+
+  const retrying = await fixture.call("listDeliveries", { states: ["retrying"], limit: 1 });
+  const scoped = await fixture.call("listDeliveries", { states: ["retrying"], scheduleId: "target", limit: 1 });
+  const absent = await fixture.call("listDeliveries", { states: ["retrying"], scheduleId: "background", limit: 1 });
+  const multiple = await fixture.call("listDeliveries", { states: ["held", "retrying", "waiting"], limit: 3 });
+  const filtered = await fixture.call("listDeliveries", { states: ["held", "retrying"], scheduleId: "target", limit: 1, scheduledFrom: deliveries[2].scheduledAt });
+  const mixed = await fixture.call("listDeliveries", { states: ["retrying", "expired"], limit: 1 });
+
+  assert.equal(retrying.upperPosition, "105");
+  assert.deepEqual(retrying.items.map((delivery) => delivery.position), ["102"]);
+  assert.ok(retrying.nextCursor);
+  assert.equal(scoped.upperPosition, "102");
+  assert.equal(scoped.nextCursor, null);
+  assert.equal(absent.upperPosition, "0");
+  assert.equal(absent.nextCursor, null);
+  assert.equal(multiple.upperPosition, "105");
+  assert.deepEqual(multiple.items.map((delivery) => delivery.position), ["101", "102", "103"]);
+  assert.deepEqual(filtered.items, []);
+  assert.ok(filtered.nextCursor);
+  assert.equal(filtered.upperPosition, "103");
+  assert.deepEqual(mixed.items, []);
+  assert.equal(mixed.upperPosition, "107");
+
+  await store.commitManagement({ changes: { deliveries: [
+    { ...deliveries[0], state: "retrying" },
+    { ...deliveries[2], state: "retrying" },
+    { ...deliveries[5], state: "retrying" },
+  ] } });
+  await fixture.restart();
+
+  const continued = await fixture.call("listDeliveries", { cursor: retrying.nextCursor });
+
+  assert.deepEqual(continued.items.map((delivery) => delivery.position), ["103", "105"]);
+  assert.equal(continued.nextCursor, null);
+  assert.equal(continued.upperPosition, "105");
+});
+
+test.test("recovery and live pages use ordered index searches for the actual driver statements", async (context) => {
+  const fixture = await createFixture(context);
+  const store = await fixture.openStore();
+  const database = new sqlite.DatabaseSync(fixture.databaseFilePath, { readOnly: true });
+  const prepare = sqlite.DatabaseSync.prototype.prepare;
+  const queries = [];
+
+  context.after(() => database.close());
+  context.mock.method(sqlite.DatabaseSync.prototype, "prepare", function (query) {
+    queries.push(query);
+
+    return prepare.call(this, query);
+  });
+
+  await store.getActiveAttempts();
+  assertOrderedSearch("attempts_active_position");
+  await store.getRecoveryDeliveries({ afterPosition: "10" });
+  assertOrderedSearch("deliveries_live_position");
+  await store.getEligibleDeliveries({ now: new Date(baseTime).toISOString() });
+  assertOrderedSearch("deliveries_queue");
+
+  for (const scheduleId of [undefined, "target"]) {
+    for (const unresolvedStates of [["retrying"], ["retrying", "waiting", "blocked"]]) {
+      const index = scheduleId ? "deliveries_schedule" : "deliveries_live_state";
+
+      await store.getUpperPosition("deliveries", { scheduleId, unresolvedStates });
+      assertOrderedSearch(index, unresolvedStates.length);
+      await store.scanRecords("deliveries", { scheduleId, unresolvedStates, afterPosition: "1", upperPosition: "100" });
+      assertOrderedSearch(index, unresolvedStates.length);
+    }
+  }
+
+  function assertOrderedSearch(index, searches = 1) {
+    const query = queries.pop();
+    const plan = prepare.call(database, `EXPLAIN QUERY PLAN ${query}`).all().map((entry) => entry.detail);
+
+    assert.equal(plan.filter((detail) => detail.startsWith("SEARCH records") && detail.includes(index)).length, searches, plan.join("\n"));
+    assert.doesNotMatch(plan.join("\n"), /SCAN |TEMP B-TREE/);
+  }
+});

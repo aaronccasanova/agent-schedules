@@ -11,7 +11,7 @@ const collections = new Set([
   "schedules", "actions", "actionHeads", "deliveries", "attempts",
   "receipts", "retired", "dispositions",
 ]);
-const unresolvedStates = ["waiting", "inFlight", "retrying", "blocked", "held"];
+const liveDeliveryFilter = "collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held')";
 
 /** Inspect through SQLite read-only mode before writable open. DB/WAL data stays unchanged; SQLite may create coordination sidecars. */
 export async function openSqliteStore(options) {
@@ -114,6 +114,8 @@ export async function createSqliteStore(options) {
       CREATE INDEX dispatches_time ON dispatches(admitted_at);
     `);
 
+    createLiveIndexes(database);
+
     database.prepare("INSERT INTO metadata VALUES ('format', ?)").run(storageFormat);
     database.prepare("INSERT INTO instance VALUES (1, ?, ?)").run(JSON.stringify(options.instance), crypto.randomUUID());
     database.prepare("INSERT INTO counters VALUES (1, ?, ?)").run(JSON.stringify({ receipts: options.initialReceipt ? "1" : "0" }), crypto.randomUUID());
@@ -143,6 +145,19 @@ export async function createSqliteStore(options) {
   }
 }
 
+export function createLiveIndexes(database) {
+  database.exec(`
+    CREATE INDEX attempts_active_position ON records(collection,length(position),position)
+      WHERE collection='attempts' AND active=1;
+    CREATE INDEX deliveries_live_position ON records(collection,length(position),position)
+      WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_live_state ON records(collection,state,length(position),position)
+      WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_queue ON records(collection,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
+      WHERE collection='deliveries' AND state IN ('waiting','retrying');
+  `);
+}
+
 function createStore(database, options) {
   let closed = false;
 
@@ -165,8 +180,10 @@ function createStore(database, options) {
       return readRecord(database, collection, id);
     },
     async getReceipt(requestId) { return readRecord(database, "receipts", requestId); },
-    async getUpperPosition(collection, { scheduleId } = {}) {
+    async getUpperPosition(collection, { scheduleId, unresolvedStates } = {}) {
       assertCollection(collection);
+
+      if (unresolvedStates) return readLiveDeliveries(database, { scheduleId, unresolvedStates })[0]?.position ?? "0";
 
       if (scheduleId !== undefined) {
         return database.prepare(`SELECT position FROM records WHERE collection=? AND schedule_id=?
@@ -175,8 +192,12 @@ function createStore(database, options) {
 
       return readUpperPosition(database, collection);
     },
-    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId } = {}) {
+    async scanRecords(collection, { afterPosition = "0", upperPosition, limit = 100, scheduleId, unresolvedStates } = {}) {
       assertCollection(collection);
+
+      if (unresolvedStates) {
+        return readLiveDeliveries(database, { scheduleId, unresolvedStates, afterPosition, upperPosition, limit }).map(parseRecord);
+      }
 
       const upper = upperPosition ?? "9".repeat(100);
       const scheduleClause = scheduleId === undefined ? "" : "AND schedule_id = ?";
@@ -234,7 +255,7 @@ function createStore(database, options) {
       return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND delivery_id=? ORDER BY length(position),position LIMIT ?").all(deliveryId, limit).map(parseRecord);
     },
     async getActiveAttempts() {
-      return database.prepare("SELECT body,token FROM records WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
+      return database.prepare("SELECT body,token FROM records INDEXED BY attempts_active_position WHERE collection='attempts' AND active=1 ORDER BY length(position),position LIMIT 256").all().map(parseRecord);
     },
     async getCalendarSchedules({ afterPosition = "0", upperPosition, limit = 100 }) {
       return database.prepare(`SELECT body,token FROM records INDEXED BY calendar_refresh
@@ -253,14 +274,15 @@ function createStore(database, options) {
       return schedules.length ? schedules : select("0");
     },
     async getEligibleDeliveries({ now, afterQueuePosition = "0", limit = 100 }) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','retrying')
+      return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_queue WHERE collection='deliveries' AND state IN ('waiting','retrying')
         AND (due_at IS NULL OR due_at<=?)
         AND (length(json_extract(body,'$.queuePosition'))>length(?) OR (length(json_extract(body,'$.queuePosition'))=length(?) AND json_extract(body,'$.queuePosition')>?))
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(now, afterQueuePosition, afterQueuePosition, afterQueuePosition, limit).map(parseRecord);
     },
     async getRecoveryDeliveries({ afterPosition = "0", limit = 100 }) {
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND state IN ('waiting','inFlight','retrying','blocked','held')
-        AND (length(position)>length(?) OR (length(position)=length(?) AND position>?)) ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, limit).map(parseRecord);
+      return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_live_position WHERE ${liveDeliveryFilter}
+        AND length(position)>=length(?) AND (length(position),position)>(length(?),?)
+        ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, limit).map(parseRecord);
     },
     async countRecords(collection, { scheduleId, deliveryId, states, active } = {}) {
       assertCollection(collection);
@@ -525,6 +547,30 @@ function getRecordId(collection, record) {
   if (collection === "dispositions") return record.dispositionId;
 
   return record[`${collection.slice(0, -1)}Id`] ?? record.requestId;
+}
+
+// Each state has its own ordered index range. UNION ALL lets SQLite merge the
+// ranges in numeric creation order and stop at the shared limit without sorting.
+function readLiveDeliveries(database, { scheduleId, unresolvedStates, afterPosition, upperPosition, limit }) {
+  const scoped = scheduleId !== undefined;
+  const index = scoped ? "deliveries_schedule" : "deliveries_live_state";
+  const upperLookup = afterPosition === undefined;
+  const columns = upperLookup ? "" : ",body,token";
+  const direction = upperLookup ? "DESC" : "ASC";
+  const parameters = [];
+  const queries = [...new Set(unresolvedStates)].map((state) => {
+    parameters.push(state);
+    if (scoped) parameters.push(scheduleId);
+    if (!upperLookup) parameters.push(afterPosition, afterPosition, afterPosition, upperPosition, upperPosition);
+
+    return `SELECT length(position) AS digits,position${columns} FROM records INDEXED BY ${index}
+      WHERE state=? AND ${liveDeliveryFilter} ${scoped ? "AND schedule_id=?" : ""}
+      ${upperLookup ? "" : `AND length(position)>=length(?) AND (length(position),position)>(length(?),?)
+        AND (length(position),position)<=(length(?),?)`}`;
+  });
+
+  return database.prepare(`${queries.join(" UNION ALL ")} ORDER BY digits ${direction},position ${direction} LIMIT ?`)
+    .all(...parameters, upperLookup ? 1 : limit);
 }
 
 function readUpperPosition(database, collection) {

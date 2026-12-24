@@ -82,14 +82,20 @@ export async function readPage(store, operation, input, instance, now) {
   delete selection.cursor;
 
   const cursor = input.cursor ? decodeCursor(input.cursor, instance, operation) : {
-    historyId: instance.historyId, operation, selection,
-    upperPosition: await store.getUpperPosition(collection, { scheduleId: selection.scheduleId }),
-    afterPosition: "0",
+    historyId: instance.historyId, operation, selection, afterPosition: "0",
   };
+  const scope = { scheduleId: cursor.selection.scheduleId };
+  const states = cursor.selection.states;
+
+  if (collection === "deliveries" && states?.length && states.every((state) => unresolvedStates.includes(state))) {
+    scope.unresolvedStates = states;
+  }
+
+  cursor.upperPosition ??= await store.getUpperPosition(collection, scope);
 
   const candidates = await store.scanRecords(collection, {
     afterPosition: cursor.afterPosition, upperPosition: cursor.upperPosition, limit,
-    scheduleId: cursor.selection.scheduleId,
+    ...scope,
   });
   const items = [];
   let afterPosition = cursor.afterPosition;
