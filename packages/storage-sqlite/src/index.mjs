@@ -153,6 +153,8 @@ export function createLiveIndexes(database) {
       WHERE ${liveDeliveryFilter};
     CREATE INDEX deliveries_live_state ON records(collection,state,length(position),position)
       WHERE ${liveDeliveryFilter};
+    CREATE INDEX deliveries_schedule_queue ON records(schedule_id,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
+      WHERE ${liveDeliveryFilter};
     CREATE INDEX deliveries_queue ON records(collection,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
       WHERE collection='deliveries' AND state IN ('waiting','retrying');
   `);
@@ -252,7 +254,9 @@ function createStore(database, options) {
     async getScheduleDeliveries(scheduleId, { unresolvedOnly = false, limit = 1000 } = {}) {
       const stateClause = unresolvedOnly ? `AND state IN ('waiting','inFlight','retrying','blocked','held')` : "";
 
-      return database.prepare(`SELECT body,token FROM records WHERE collection='deliveries' AND schedule_id=? ${stateClause}
+      const queueIndex = unresolvedOnly ? "INDEXED BY deliveries_schedule_queue" : "";
+
+      return database.prepare(`SELECT body,token FROM records ${queueIndex} WHERE collection='deliveries' AND schedule_id=? ${stateClause}
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(scheduleId, limit).map(parseRecord);
     },
     async getCoverageDeliveries(scheduleId, nominalAt) {
@@ -545,7 +549,14 @@ function commitPlan(database, options, family, plan) {
     if (plan.receipt) writeRecord(database, "receipts", plan.receipt.requestId, plan.receipt);
 
     // Only changes to a pinned schedule or to outstanding work can change a host's requirements.
-    if (plan.changes?.schedules?.length || plan.changes?.deliveries?.some((delivery) => delivery.terminalAt || delivery._manualReady)) {
+    if (plan.exhaustionChanged || (family === "management" && plan.changes?.schedules?.length)
+      || plan.changes?.deliveries?.some((delivery) => {
+        if (!delivery.terminalAt && !delivery._manualReady) return false;
+
+        const exhausted = database.prepare("SELECT 1 FROM records WHERE collection='schedules' AND id=? AND state='enabled' AND due_at IS NULL").get(delivery.scheduleId);
+
+        return exhausted && (delivery._manualReady || !countUnresolved(database, delivery.scheduleId));
+      })) {
       const lease = readLease(database);
 
       if (lease.ownerId && !lease.bindingsDirty) writeLease(database, { ...lease, bindingsDirty: true });
@@ -702,7 +713,7 @@ function readBindingReport(database, owner, capabilities) {
     JOIN records AS actions ON actions.collection='actions'
       AND actions.id=json_extract(schedules.body,'$.action.actionId') || '@' || json_extract(schedules.body,'$.action.actionRevision')
     WHERE schedules.collection='schedules' AND schedules.state='enabled'
-      AND (schedules.due_at IS NOT NULL OR EXISTS (
+      AND (json_extract(schedules.body,'$.exhausted') IS NOT 1 OR EXISTS (
         SELECT 1 FROM records AS deliveries WHERE deliveries.collection='deliveries'
           AND deliveries.schedule_id=schedules.id AND deliveries.state IN ('waiting','inFlight','retrying','blocked','held')
       ))

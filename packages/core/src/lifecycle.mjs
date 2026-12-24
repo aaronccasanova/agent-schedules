@@ -60,6 +60,7 @@ export function settleDelivery(delivery, schedule, attempt, evidence, now, rando
 
   // An older result contributes evidence, never the current attempt's disposition.
   if (delivery.lastAttemptId && delivery.lastAttemptId !== attempt.attemptId) {
+    nextDelivery.acceptanceReceipt = delivery.acceptanceReceipt ?? evidence.receipt ?? null;
     return { delivery: nextDelivery, attempt: { ...settledAttempt, staleResult: true } };
   }
 

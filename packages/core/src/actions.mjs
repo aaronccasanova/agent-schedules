@@ -25,7 +25,9 @@ import { createValidationError, validateResource } from "./validation.mjs";
  * @typedef {{signal: AbortSignal, deadlineMs: number}} ActionContext
  * @typedef {(envelope: DeliveryEnvelope, context: ActionContext) => ReceiverResult | Promise<ReceiverResult>} Handler
  * @typedef {(context: ActionContext) => string | null | Promise<string | null>} CredentialProvider
- * @typedef {{handlers?: Record<string, Handler>, credentialProviders?: Record<string, CredentialProvider>}} HostRegistrations
+ * @typedef {{ownerId: string, ownerEpoch: string, actionId: string, actionRevision: string, reason: "missingHandler" | "missingCredentialProvider"}} SkippedBinding
+ * @typedef {{ownerId: string, ownerEpoch: string, skippedBindings: SkippedBinding[], skippedBindingCount: number}} BindingReport
+ * @typedef {{handlers?: Record<string, Handler>, credentialProviders?: Record<string, CredentialProvider>, onSkippedBindingsChange?: (report: BindingReport) => void}} HostRegistrations
  */
 
 /** @param {HostRegistrations} options */

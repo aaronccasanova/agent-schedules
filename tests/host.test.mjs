@@ -245,6 +245,117 @@ test.test("CLI file-backed credentials block on invalid contents and use an atom
   assert.equal((await fixture.call("listDeliveries")).items[0].state, "accepted");
 });
 
+test.test("A late callback cannot replace the receipt of a newer accepted attempt", async (context) => {
+  const fixture = await createDeliveryFixture(context);
+  const pending = Promise.withResolvers();
+  let original;
+
+  await fixture.createAction("receiver", { ...handler, replaySafety: { mode: "repeatSafe" } });
+  await fixture.createSchedule("reminder", "receiver", { policies: { retry: { attemptTimeoutMs: 100, initialBackoffMs: 10 } } });
+
+  const engine = await startEngine(fixture.context, {}, { handlers: { save(envelope) {
+    const response = accept(envelope);
+
+    response.receipt.receiptId = envelope.attemptId;
+    if (original) return response;
+
+    original = response;
+    return pending.promise;
+  } } });
+
+  try {
+    await waitUntil(async () => (await fixture.call("listDeliveries")).items[0]?.state === "accepted");
+    pending.resolve(original);
+    const attemptId = original.receipt.receiptId;
+
+    await waitUntil(async () => (await fixture.call("getAttempt", { attemptId })).staleResult);
+    const delivery = await fixture.call("getDelivery", { deliveryId: original.deliveryId });
+
+    assert.equal(delivery.state, "accepted");
+    assert.notEqual(delivery.lastAttemptId, attemptId);
+    assert.equal(delivery.acceptanceReceipt.receiptId, delivery.lastAttemptId);
+    assert.equal((await fixture.call("getAttempt", { attemptId })).receipt.receiptId, attemptId);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test.test("A contested settlement samples both clocks again and preserves the late receipt", async (context) => {
+  const now = Date.now();
+  let elapsed = 0;
+  const fixture = await createDeliveryFixture(context, { clock: { now: () => now, monotonicNow: () => elapsed } });
+
+  await fixture.createAction("receiver", handler);
+  await fixture.createSchedule("reminder", "receiver", { policies: { retry: { attemptTimeoutMs: 100 } } });
+  const store = await openSqliteStore({ databaseFilePath: fixture.databaseFilePath });
+  const contended = Object.create(store);
+
+  context.after(() => store.close());
+  contended.settleAttempt = async (plan) => {
+    if (elapsed) return store.settleAttempt(plan);
+
+    elapsed = 100;
+    return { committed: false, conflict: true };
+  };
+
+  const step = await fixture.scheduler.execute("stepEngine", {}, contended, { handlers: { save: accept } });
+  const attempt = (await fixture.call("listAttempts")).items[0];
+
+  assert.ok(step.ok);
+  assert.equal(attempt.outcome, "uncertain");
+  assert.equal(attempt.receipt.receiptId, attempt.deliveryId);
+  assert.deepEqual(step.data.uncertainAttemptIds, [attempt.attemptId]);
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "held");
+});
+
+test.test("A never-resolving credential lookup times out without sending or consuming the only slot forever", async (context) => {
+  const fixture = await createDeliveryFixture(context, { settings: { maxActiveAttempts: 1 } });
+  const requests = [];
+  const endpoint = await createReceiver(context, requests);
+  const provider = Promise.withResolvers();
+
+  await fixture.createAction("web", { ...endpoint, replaySafety: { mode: "unproven" } });
+  await fixture.createSchedule("web", "web", { policies: { retry: { attemptTimeoutMs: 100 } } });
+
+  const step = await fixture.call("stepEngine", {}, { credentialProviders: { key: () => provider.promise } });
+  const attempt = (await fixture.call("listAttempts")).items[0];
+
+  assert.deepEqual(step.uncertainAttemptIds, []);
+  assert.equal(attempt.outcome, "temporaryFailure");
+  assert.equal(attempt.effect, "none");
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "retrying");
+  provider.resolve("valid");
+  await timers.setTimeout(50);
+  assert.equal(requests.length, 0);
+});
+
+test.test("Graceful shutdown fences an ignored abort and returns bounded recovery evidence", { timeout: 10000 }, async (context) => {
+  const fixture = await createDeliveryFixture(context);
+  const started = Promise.withResolvers();
+  const ignored = Promise.withResolvers();
+
+  await fixture.createAction("receiver", handler);
+  await fixture.createSchedule("reminder", "receiver");
+  const engine = await startEngine(fixture.context, {}, { handlers: { save(envelope, budget) {
+    started.resolve({ envelope, signal: budget.signal });
+    return ignored.promise;
+  } } });
+  const invocation = await started.promise;
+  const stoppingAt = performance.now();
+  const result = await engine.stop();
+
+  assert.ok(performance.now() - stoppingAt < 6500);
+  assert.equal(invocation.signal.aborted, true);
+  assert.deepEqual(result.data.uncertainAttemptIds, [invocation.envelope.attemptId]);
+  ignored.resolve(accept(invocation.envelope));
+  await timers.setImmediate();
+  await fixture.call("stepEngine");
+  const delivery = await fixture.call("getDelivery", { deliveryId: invocation.envelope.deliveryId });
+
+  assert.equal(delivery.state, "held");
+  assert.equal(delivery.acceptanceReceipt, null);
+});
+
 function accept(envelope) {
   return {
     format: "agent-schedules/action-result", deliveryId: envelope.deliveryId, outcome: "accepted", effect: "accepted",

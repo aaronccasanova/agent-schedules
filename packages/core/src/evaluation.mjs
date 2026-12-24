@@ -85,6 +85,7 @@ export async function evaluateSchedule(store, schedule, instance, owner, runtime
 
   if (!capacityBlocked) nextSchedule.evaluation.blockReason = null;
 
+  plan.exhaustionChanged = schedule.exhausted !== nextSchedule.exhausted;
   addChange(plan, "schedules", nextSchedule);
   plan.capacity = { scheduleId: schedule.scheduleId, additional };
   plan.reconciliation = { lastSchedulePosition: schedule.position };
@@ -136,6 +137,7 @@ export async function refreshCalendarSchedule(store, schedule, instance, owner, 
     nextSchedule._evaluationFailure = { code: error.code, message: String(error.message).slice(0, 1024), observedAt: now };
   }
 
+  plan.exhaustionChanged = schedule.exhausted !== nextSchedule.exhausted;
   addChange(plan, "schedules", nextSchedule);
 
   const commit = await store.commitEvaluation(plan);

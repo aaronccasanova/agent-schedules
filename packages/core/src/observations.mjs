@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 
 import { addTime, createError, deliveryStates, stripInternal, unresolvedStates } from "./common.mjs";
 import { getCoverageSelections } from "./coverage.mjs";
+import { getReplaySafetyDeadline } from "./lifecycle.mjs";
 import { compareSelections, getNextSelection } from "./recurrence.mjs";
 
 const scheduleSummaryFields = ["scheduleId", "position", "controlRevision", "definitionGeneration", "state", "exhausted", "metadata", "createdAt", "updatedAt", "effectiveAt", "action", "nextNominalAt", "pendingDeliveryCount", "retired"];
@@ -43,6 +44,8 @@ export function observeDelivery(delivery) {
 
   // The pinned action observation contains semantics, never credential values.
   delete observation.action.config;
+  observation.readyAttemptId ??= null;
+  observation.replaySafetyDeadlineAt = getReplaySafetyDeadline(delivery);
 
   return observation;
 }
@@ -136,7 +139,7 @@ export async function readPage(store, operation, input, instance, now) {
 export async function inspectSchedule(store, input, schedule, now, runtime = {}) {
   const observation = await observeSchedule(store, schedule);
   const engine = await observeEngine(store, now);
-  const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 100000 });
+  const deliveries = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 1 });
   const oldestUnresolvedDelivery = deliveries.find((delivery) => unresolvedStates.includes(delivery.state));
   const lastAttempt = await store.getLastAttempt(schedule.scheduleId);
   let reason = "ready";

@@ -431,7 +431,7 @@ export function getSchemaRegistry() {
 
 function createDeliverySchema(properties) {
   // Retained manual retry receipts can predate the first readiness grant.
-  return createObjectSchema({...properties, readyAttemptId: nullableIdSchema}, Object.keys(properties));
+  return createObjectSchema({...properties, readyAttemptId: nullableIdSchema, replaySafetyDeadlineAt: nullableInstantSchema}, Object.keys(properties));
 }
 
 function createActionResultSchema(requireAcceptanceReceipt) {

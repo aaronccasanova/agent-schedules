@@ -388,7 +388,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
       if (step && !beforeTransmission) uncertainAttemptIds.add(attempt.attemptId);
 
-      if (await settleEvidence(store, owner, attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
+      if (await settleEvidence(store, owner, attempt.attemptId, evidence, runtime)) attemptsSettled += 1;
     }
 
     return { utcDeadline, elapsedDeadline };
@@ -436,16 +436,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         runtime.fault?.("invocation:afterEffect");
       }
 
-      const now = getNow(runtime.clock);
-      const elapsed = runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= admission.delivery.policies.retry.attemptTimeoutMs;
-
-      if ((now >= admission.attempt.deadlineAt || elapsed) && evidence.outcome !== "canceledBeforeInvocation"
-        && invocation.transmissionStarted !== false) {
-        evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation result was observed after its deadline." };
-      }
-
-      if (step && evidence.outcome === "uncertain") uncertainAttemptIds.add(admission.attempt.attemptId);
-      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, now)) attemptsSettled += 1;
+      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, invocation)) attemptsSettled += 1;
+      if (step && (invocation.uncertain || evidence.outcome === "uncertain")) uncertainAttemptIds.add(admission.attempt.attemptId);
     } catch (error) {
       if (released) return;
       if (step) uncertainAttemptIds.add(admission.attempt.attemptId);
@@ -455,7 +447,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       try {
         const evidence = { outcome: "uncertain", effect: "possible", code: "ADAPTER_FAILURE", diagnostic: "Invocation did not produce a confirmed result." };
 
-        if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, getNow(runtime.clock))) attemptsSettled += 1;
+        if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime)) attemptsSettled += 1;
       } catch (settlementError) {
         recordOwnershipLoss(settlementError, admission.attempt.attemptId);
       }
@@ -599,9 +591,14 @@ async function prepareAdmission(store, delivery, instance, owner, registrations,
   if (getTerminalGate(delivery, schedule, now, { admission: true })) return null;
   if (!canReplay(delivery, now) || (delivery.uncertainEffect && delivery.policies.retry.uncertainRetry === "hold" && !delivery._manualReady)) return null;
 
-  const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: instance.settings.maxUnresolvedDeliveriesPerSchedule + 1 });
+  const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
 
-  if (delivery.policies.overlap !== "allow" && unresolved[0]?.deliveryId !== delivery.deliveryId) return null;
+  if (getMissingBinding(action.config, registrations)) return null;
+  if (delivery.policies.overlap !== "allow") {
+    const unresolved = await store.getScheduleDeliveries(schedule.scheduleId, { unresolvedOnly: true, limit: 1 });
+
+    if (unresolved[0]?.deliveryId !== delivery.deliveryId) return null;
+  }
 
   const counters = await store.getCounters();
   const plan = createPlan(instance, counters, now);
@@ -609,9 +606,6 @@ async function prepareAdmission(store, delivery, instance, owner, registrations,
   plan.owner = owner;
   addExpectation(plan, "schedules", schedule.scheduleId, schedule);
   addExpectation(plan, "deliveries", delivery.deliveryId, delivery);
-
-  const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
-  if (getMissingBinding(action.config, registrations)) return null;
 
   const firstAttemptAt = delivery.firstAttemptAt ?? now;
   const nextDelivery = {
@@ -652,7 +646,7 @@ export function buildCommandEnvelope(instance, delivery, attempt) {
   };
 }
 
-async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
+async function settleEvidence(store, owner, attemptId, evidence, runtime, invocation) {
   for (let retry = 0; retry < 20; retry += 1) {
     const attempt = await store.getRecord("attempts", attemptId);
 
@@ -665,6 +659,7 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
       if (!delivery) return false;
 
       const instance = await store.getInstance();
+      const now = getNow(runtime.clock);
       const plan = createPlan(instance, await store.getCounters(), now);
 
       plan.owner = owner;
@@ -676,7 +671,10 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
         _lateEvidence: [...(attempt._lateEvidence ?? []), { ...evidence, observedAt: now }].slice(-2),
       });
       addChange(plan, "deliveries", {
-        ...delivery, acceptanceReceipt: evidence.receipt ?? delivery.acceptanceReceipt,
+        ...delivery,
+        acceptanceReceipt: delivery.lastAttemptId === attemptId
+          ? evidence.receipt ?? delivery.acceptanceReceipt
+          : delivery.acceptanceReceipt ?? evidence.receipt ?? null,
         _effectAccepted: delivery._effectAccepted || evidence.effect === "accepted",
         deliveryRevision: increment(delivery.deliveryRevision),
       });
@@ -692,6 +690,16 @@ async function settleEvidence(store, owner, attemptId, evidence, runtime, now) {
     const schedule = await store.getRecord("schedules", delivery.scheduleId);
     const instance = await store.getInstance();
     const counters = await store.getCounters();
+
+    // A conflicting edit can force settlement to cross a deadline before the next conditional write.
+    const now = getNow(runtime.clock);
+
+    if (invocation && invocation.transmissionStarted !== false && evidence.outcome !== "canceledBeforeInvocation"
+      && (now >= attempt.deadlineAt || runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= delivery.policies.retry.attemptTimeoutMs)) {
+      evidence = { ...evidence, outcome: "uncertain", effect: "possible", code: "ATTEMPT_DEADLINE", diagnostic: "The invocation missed its settlement deadline." };
+      invocation.uncertain = true;
+    }
+
     const plan = createPlan(instance, counters, now);
 
     plan.owner = owner;
