@@ -145,6 +145,189 @@ test.test("local settlement wakes a waiting owner when its only slot opens", { t
   assert.ok((await second.promise) - settledAt < 250);
 });
 
+test.test("full skipped pages drain once, a step returns, and healthy work wakes the foreground owner", { timeout: 4000 }, async (context) => {
+  const fixture = await createFixture(context, { admissionBatchSize: 2 });
+  const materializer = Object.create(fixture.store);
+  const idle = Promise.withResolvers();
+  const healthy = Promise.withResolvers();
+  let candidateReads = 0;
+
+  materializer.getEligibleDeliveries = async () => [];
+
+  for (let index = 0; index < 4; index += 1) await fixture.createSchedule(`paused-${index}`);
+
+  const prepared = await createScheduler().execute("stepEngine", {}, materializer);
+
+  assert.equal(prepared.data.engine.unresolvedDeliveryCount, 4);
+
+  for (let index = 0; index < 4; index += 1) {
+    await fixture.call("pauseSchedule", { scheduleId: `paused-${index}`, requestId: `pause-${index}`, expectedControlRevision: "1" });
+  }
+
+  const step = await createScheduler({
+    wait(milliseconds) {
+      assert.equal(milliseconds, 0);
+
+      return timers.setImmediate();
+    },
+  }).execute("stepEngine", {}, fixture.store);
+
+  assert.equal(step.ok, true, JSON.stringify(step.error));
+  assert.equal(step.data.attemptsStarted, 0);
+  assert.equal(step.data.stoppedReason, "noDueWork");
+
+  const observedStore = Object.create(fixture.store);
+
+  observedStore.getEligibleDeliveries = (selection) => {
+    candidateReads += 1;
+
+    return fixture.store.getEligibleDeliveries(selection);
+  };
+
+  await fixture.start({
+    adapter(config, envelope) { healthy.resolve(envelope.scheduleId); return accepted; },
+    wait(milliseconds, signal) {
+      if (milliseconds > 0) idle.resolve(candidateReads);
+
+      return timers.setTimeout(milliseconds, undefined, { signal });
+    },
+  }, observedStore);
+
+  const initialReads = await idle.promise;
+
+  assert.ok(initialReads >= 2 && initialReads <= 6);
+  await timers.setTimeout(100);
+  assert.equal(candidateReads, initialReads);
+
+  await fixture.createSchedule("healthy");
+
+  assert.equal(await healthy.promise, "healthy");
+});
+
+test.test("due time, retry backoff, and dispatch pacing remain separate deadlines", { timeout: 3000 }, async (context) => {
+  const fixture = await createFixture(context, { dispatchesPerSecond: 1 });
+  const baseTime = Date.now();
+  const effects = [];
+  const waits = [];
+  const done = Promise.withResolvers();
+  let elapsedMs = 0;
+  let interrupted = false;
+
+  await fixture.createSchedule("paced", {
+    time: { kind: "at", at: new Date(baseTime + 40).toISOString() },
+    policies: { retry: { initialBackoffMs: 300 } },
+  });
+
+  const engine = await fixture.start({
+    clock: { now: () => baseTime + elapsedMs, monotonicNow: () => elapsedMs },
+    random: () => 1,
+    adapter() {
+      effects.push(elapsedMs);
+      if (effects.length === 1) return { outcome: "uncertain", effect: "possible" };
+
+      done.resolve();
+
+      return accepted;
+    },
+    async wait(milliseconds) {
+      if (milliseconds > 0) waits.push(milliseconds);
+
+      if (milliseconds === 300 && !interrupted) {
+        interrupted = true;
+        elapsedMs += 50;
+        await fixture.call("updateScheduleMetadata", {
+          requestId: "edit", scheduleId: "paced", expectedControlRevision: "1", metadata: { label: "changed" },
+        });
+      } else {
+        elapsedMs += milliseconds;
+      }
+
+      await timers.setImmediate();
+    },
+  });
+
+  await done.promise;
+  await engine.stop();
+
+  assert.deepEqual(effects, [40, 1040]);
+  assert.deepEqual(waits.slice(0, 4), [40, 300, 250, 700]);
+});
+
+test.test("expiry and retry duration behind a full recovery page interrupt long backoff", { timeout: 3000 }, async (context) => {
+  const fixture = await createFixture(context, { admissionBatchSize: 1 });
+  const baseTime = Date.now();
+  const done = Promise.withResolvers();
+  const waits = [];
+  let elapsedMs = 0;
+
+  for (const [scheduleId, policies] of [
+    ["backoff", {}],
+    ["duration", { retry: { retryDurationMs: 120 } }],
+    ["late", { maximumLatenessMs: 170 }],
+  ]) {
+    await fixture.createSchedule(scheduleId, {
+      time: { kind: "at", at: new Date(baseTime).toISOString() }, policies,
+    });
+  }
+
+  const engine = await fixture.start({
+    clock: { now: () => baseTime + elapsedMs, monotonicNow: () => elapsedMs },
+    random: () => 1,
+    adapter: () => ({ outcome: "uncertain", effect: "possible" }),
+    async wait(milliseconds) {
+      if (milliseconds > 0) waits.push(milliseconds);
+
+      if (elapsedMs >= 170 && milliseconds > 0) done.resolve();
+      else elapsedMs += milliseconds;
+
+      await timers.setImmediate();
+    },
+  });
+
+  await done.promise;
+  await engine.stop();
+
+  const deliveries = await fixture.call("listDeliveries", {});
+
+  assert.deepEqual(waits.slice(0, 2), [120, 50]);
+  assert.deepEqual(deliveries.items.map((delivery) => delivery.state), ["retrying", "failed", "expired"]);
+});
+
+for (const clockSource of ["utc", "monotonic"]) {
+  test.test(`an active attempt wakes for its ${clockSource} deadline when the other clock stands still`, { timeout: 3000 }, async (context) => {
+    const fixture = await createFixture(context);
+    const baseTime = Date.now();
+    const waits = [];
+    let elapsedMs = 0;
+
+    await fixture.createSchedule("slow", { policies: { retry: { attemptTimeoutMs: 90 } } });
+
+    const scheduler = createScheduler({
+      clock: {
+        now: () => baseTime + (clockSource === "utc" ? elapsedMs : 0),
+        monotonicNow: () => clockSource === "monotonic" ? elapsedMs : 0,
+      },
+      adapter(config, envelope, { signal }) {
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve({ outcome: "uncertain", effect: "possible" }), { once: true });
+        });
+      },
+      async wait(milliseconds) {
+        if (milliseconds > 0) waits.push(milliseconds);
+
+        elapsedMs += milliseconds;
+        await timers.setImmediate();
+      },
+    });
+    const step = await scheduler.execute("stepEngine", {}, fixture.store);
+
+    assert.equal(step.ok, true, JSON.stringify(step.error));
+    assert.equal(waits[0], 90);
+    assert.equal(step.data.attemptsSettled, 1);
+    assert.equal((await fixture.call("listAttempts", {})).items[0].outcome, "uncertain");
+  });
+}
+
 async function createFixture(context, settings = {}) {
   const instanceDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "schedules-idle-"));
   const manifestFilePath = path.join(instanceDirPath, "manifest.json");
