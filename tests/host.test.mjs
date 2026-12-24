@@ -156,6 +156,124 @@ test.test("A hung handler relinquishes the only slot at its deadline. Late evide
   }
 });
 
+for (const boundary of ["candidate page", "action lookup", "handler check", "command check", "HTTP check"]) {
+  test.test("A bounded step reaches its deadline during the " + boundary, async (context) => {
+    let elapsed = 0;
+    let checks = 0;
+    let calls = 0;
+    const fixture = await createDeliveryFixture(context, { clock: { now: Date.now, monotonicNow: () => elapsed } });
+    const requests = [];
+    const action = boundary === "HTTP check" ? await createReceiver(context, requests) : boundary === "command check" ? fixture.command : handler;
+
+    await fixture.createAction("receiver", action);
+    await fixture.createSchedule("reminder", "receiver");
+
+    const store = await openSqliteStore({ databaseFilePath: fixture.databaseFilePath });
+    const delayed = Object.create(store);
+
+    context.after(() => store.close());
+    delayed.deadlineMs = 100;
+    delayed.getEligibleDeliveries = async (query) => {
+      const candidates = await store.getEligibleDeliveries(query);
+
+      if (boundary === "candidate page" && candidates.length) elapsed = 100;
+      return candidates;
+    };
+    delayed.getRecord = async (collection, id) => {
+      const record = await store.getRecord(collection, id);
+
+      if (boundary === "action lookup" && collection === "actions") elapsed = 100;
+      return record;
+    };
+    delayed.checkInvocation = async (query) => {
+      const authorized = await store.checkInvocation(query);
+
+      checks += 1;
+      if (checks === (boundary === "handler check" ? 1 : 2)) elapsed = 100;
+      return authorized;
+    };
+
+    const result = await fixture.scheduler.execute("stepEngine", {}, delayed, {
+      handlers: { save(envelope) { calls += 1; return accept(envelope); } },
+      credentialProviders: { key: () => "fixture-token" },
+    });
+    const attempts = (await fixture.call("listAttempts")).items;
+
+    assert.ok(result.ok, JSON.stringify(result.error));
+    assert.equal(result.data.stoppedReason, "deadline");
+    assert.equal(calls, 0);
+    assert.equal(requests.length, 0);
+    assert.deepEqual(result.data.uncertainAttemptIds, []);
+    if (boundary === "candidate page" || boundary === "action lookup") {
+      assert.equal(result.data.attemptsStarted, 0);
+      assert.deepEqual(attempts, []);
+      return;
+    }
+
+    assert.equal(checks, boundary === "handler check" ? 1 : 2);
+    assert.equal(result.data.attemptsStarted, 1);
+    assert.equal(attempts[0].effect, "none");
+    assert.equal(attempts[0].startedAt, null);
+    assert.equal(attempts[0].outcome, "canceledBeforeInvocation");
+  });
+}
+
+test.test("A step deadline during credential lookup preserves proof that no request was sent", async (context) => {
+  let elapsed = 0;
+  const fixture = await createDeliveryFixture(context, { clock: { now: Date.now, monotonicNow: () => elapsed } });
+  const requests = [];
+  const endpoint = await createReceiver(context, requests);
+  const provider = Promise.withResolvers();
+
+  await fixture.createAction("web", { ...endpoint, replaySafety: { mode: "unproven" } });
+  await fixture.createSchedule("reminder", "web");
+  const result = await fixture.scheduler.execute("stepEngine", {}, { ...fixture.context, deadlineMs: 100 }, {
+    credentialProviders: { key() { elapsed = 100; return provider.promise; } },
+  });
+
+  provider.resolve("fixture-token");
+  await timers.setImmediate();
+  const attempt = (await fixture.call("listAttempts")).items[0];
+
+  assert.equal(result.data.stoppedReason, "deadline");
+  assert.equal(result.data.attemptsSettled, 1);
+  assert.deepEqual(result.data.uncertainAttemptIds, []);
+  assert.equal(attempt.outcome, "temporaryFailure");
+  assert.equal(attempt.effect, "none");
+  assert.equal(requests.length, 0);
+  await fixture.call("stepEngine");
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "retrying");
+});
+
+test.test("A step deadline after HTTP transmission keeps a lost reply uncertain on recovery", { timeout: 3000 }, async (context) => {
+  let elapsed = 0;
+  const fixture = await createDeliveryFixture(context, { clock: { now: Date.now, monotonicNow: () => elapsed } });
+  const receiver = http.createServer((request) => {
+    request.resume();
+    elapsed = 100;
+  });
+
+  receiver.listen(0, "127.0.0.1");
+  await events.once(receiver, "listening");
+  context.after(() => receiver.close());
+  await fixture.createAction("web", {
+    kind: "http", url: "http://127.0.0.1:" + receiver.address().port, allowInsecureLoopback: true,
+    acceptanceBoundary: "endpointAccepted", replaySafety: { mode: "unproven" },
+  });
+  await fixture.createSchedule("reminder", "web");
+
+  const result = await fixture.scheduler.execute("stepEngine", {}, { ...fixture.context, deadlineMs: 100 });
+
+  await fixture.call("stepEngine");
+  const attempt = (await fixture.call("listAttempts")).items[0];
+
+  assert.equal(result.data.stoppedReason, "deadline");
+  assert.deepEqual(result.data.uncertainAttemptIds, [attempt.attemptId]);
+  assert.equal(attempt.outcome, "uncertain");
+  assert.equal(attempt.effect, "possible");
+  assert.equal((await fixture.call("listDeliveries")).items[0].state, "held");
+});
+
 test.test("A blocking handler cannot settle past the elapsed guard, even with a fixed wall clock", async (context) => {
   const now = Date.now();
   const fixture = await createDeliveryFixture(context, { clock: { now: () => now, monotonicNow: () => performance.now() } });

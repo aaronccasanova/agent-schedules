@@ -97,6 +97,10 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     waitController?.abort();
   }
 
+  function hasStepDeadlineElapsed() {
+    return step && runtime.clock.monotonicNow() >= deadlineAt;
+  }
+
   async function waitForWork(milliseconds) {
     if (wakePending || milliseconds <= 0) {
       wakePending = false;
@@ -203,18 +207,20 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           let scanned = 0;
 
           for (const delivery of eligible) {
-            if (failure || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
+            if (failure || stopRequested || hasStepDeadlineElapsed() || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
 
             if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchWrapUpperPosition)) break;
+
+            const admission = await prepareAdmission(store, delivery, instance, owner, registrations, getNow(runtime.clock));
+
+            // A slow read can exhaust the step before the claim. Leave this candidate for the next owner.
+            if (failure || stopRequested || hasStepDeadlineElapsed()) break;
 
             const previousPosition = dispatchPosition;
 
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
 
-            const admission = await prepareAdmission(store, delivery, instance, owner, registrations, getNow(runtime.clock));
-
-            if (failure || stopRequested) break;
             if (!admission) continue;
 
             // Reserve before awaiting the claim so simultaneous instances cannot overrun the process bound.
@@ -275,6 +281,11 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           progressed ||= dispatchWakeAt === Infinity && moreCandidates;
         }
 
+        if (hasStepDeadlineElapsed()) {
+          stoppedReason = "deadline";
+          break;
+        }
+
         if (step && !active.size && (!progressed || attemptsStarted >= maximumAttempts)) {
           stoppedReason = attemptsStarted >= maximumAttempts ? "attemptLimit" : "noDueWork";
           break;
@@ -305,14 +316,23 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     } finally {
       stopWatching?.();
 
+      const draining = [];
+
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
         abandonInvocation(invocation);
+
+        // The aborted sender can still prove that a pending credential lookup never transmitted.
+        if (!failure && stoppedReason === "deadline" && invocation.transmissionStarted === false) {
+          draining.push(settleTimeout(attemptId, true).catch((error) => recordOwnershipLoss(error, attemptId)));
+        } else {
+          draining.push(invocation.promise);
+        }
       }
 
       // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
       try {
-        if (active.size) await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
+        if (draining.length) await Promise.race([Promise.allSettled(draining), runtime.wait(250)]);
       } catch (error) {
         failure ??= createEngineFailure(error, owner);
       }
@@ -380,18 +400,22 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         abandonInvocation(invocation);
         active.delete(attempt.attemptId);
       }
-      // Only the live sender can establish that it never queued any request bytes.
-      const beforeTransmission = invocation?.transmissionStarted === false;
-      const evidence = beforeTransmission
-        ? { outcome: "temporaryFailure", effect: "none", code: "HTTP_PRE_SEND_TIMEOUT" }
-        : { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement." };
 
-      if (step && !beforeTransmission) uncertainAttemptIds.add(attempt.attemptId);
-
-      if (await settleEvidence(store, owner, attempt.attemptId, evidence, runtime)) attemptsSettled += 1;
+      await settleTimeout(attempt.attemptId, invocation?.transmissionStarted === false);
     }
 
     return { utcDeadline, elapsedDeadline };
+  }
+
+  async function settleTimeout(attemptId, beforeTransmission) {
+    // Only the live sender can establish that it never queued any request bytes.
+    const evidence = beforeTransmission
+      ? { outcome: "temporaryFailure", effect: "none", code: "HTTP_PRE_SEND_TIMEOUT" }
+      : { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement." };
+
+    if (step && !beforeTransmission) uncertainAttemptIds.add(attemptId);
+    if (await settleEvidence(store, owner, attemptId, evidence, runtime)) attemptsSettled += 1;
+    if (beforeTransmission) uncertainAttemptIds.delete(attemptId);
   }
 
   async function invokeDelivery(admission, invocation) {
@@ -400,14 +424,14 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     try {
       const mayInvoke = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
 
-      if (failure || invocation.controller.signal.aborted) {
+      if (released || failure || (invocation.controller.signal.aborted && stoppedReason !== "deadline")) {
         uncertainAttemptIds.add(admission.attempt.attemptId);
         return;
       }
 
       let evidence;
 
-      if (!mayInvoke) {
+      if (!mayInvoke || invocation.controller.signal.aborted || hasStepDeadlineElapsed()) {
         evidence = { outcome: "canceledBeforeInvocation", effect: "none", startedAt: null, code: "ADMISSION_INVALIDATED", diagnostic: "Invocation was prevented by a final state check." };
       } else {
         runtime.fault?.("invocation:beforeEffect");
@@ -418,10 +442,12 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           replaySafetyDeadlineAt: admission.attempt._replaySafetyDeadlineAt,
           onTransmission() { invocation.transmissionStarted = true; },
           async checkInvocation() {
-            if (released || failure || invocation.controller.signal.aborted) return false;
+            if (released || failure || invocation.controller.signal.aborted || hasStepDeadlineElapsed()) return false;
 
             try {
-              return await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+              const authorized = await store.checkInvocation({ owner, attemptId: admission.attempt.attemptId, now: getNow(runtime.clock) });
+
+              return authorized && !hasStepDeadlineElapsed();
             } catch (error) {
               recordOwnershipLoss(error, admission.attempt.attemptId);
               return false;
@@ -436,7 +462,10 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         runtime.fault?.("invocation:afterEffect");
       }
 
-      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, invocation)) attemptsSettled += 1;
+      if (await settleEvidence(store, owner, admission.attempt.attemptId, evidence, runtime, invocation)) {
+        attemptsSettled += 1;
+        if (stoppedReason === "deadline" && evidence.effect === "none") uncertainAttemptIds.delete(admission.attempt.attemptId);
+      }
       if (step && (invocation.uncertain || evidence.outcome === "uncertain")) uncertainAttemptIds.add(admission.attempt.attemptId);
     } catch (error) {
       if (released) return;
