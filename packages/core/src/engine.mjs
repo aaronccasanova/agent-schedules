@@ -414,7 +414,7 @@ async function prepareAdmission(store, delivery, instance, owner, runtime, now) 
   const action = await store.getRecord("actions", `${delivery.action.actionId}@${delivery.action.actionRevision}`);
   const firstAttemptAt = delivery.firstAttemptAt ?? now;
   const nextDelivery = {
-    ...delivery, state: "inFlight", deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
+    ...delivery, state: "inFlight", readyAttemptId: null, deliveryRevision: increment(delivery.deliveryRevision), frozenAt: delivery.frozenAt ?? now,
     firstAttemptAt, attemptCount: increment(delivery.attemptCount), lastAttemptId: createId(), blockReason: null,
     retryDeadlineAt: delivery.retryDeadlineAt ?? (delivery.policies.retry.retryDurationMs === null ? null : addTime(firstAttemptAt, delivery.policies.retry.retryDurationMs)),
     _manualReady: false,

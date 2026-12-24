@@ -30,7 +30,7 @@ for (const batchSize of [1, 2, 100]) {
 }
 
 test.test("AS-003/025 replay-all capacity preserves due cursor through restart and drain", { skip: !nativeRuntime }, async (context) => {
-  const fixture = await createFixture(context, { settings: { maxUnresolvedDeliveries: 2, maxUnresolvedDeliveriesPerSchedule: 2 }, outcomes: [{ outcome: "retryableFailure", effect: "none" }] });
+  const fixture = await createFixture(context, { settings: { maxUnresolvedDeliveries: 2, maxUnresolvedDeliveriesPerSchedule: 2 }, outcomes: [{ outcome: "temporaryFailure", effect: "none" }] });
 
   await fixture.createSchedule({ kind: "interval", everyMs: 300000 }, { catchUp: "all", overlap: "bufferAll" });
   fixture.setTime("2026-12-15T10:17:00.000Z");
@@ -152,7 +152,7 @@ test.test("AS-011/026 retired request and canceled IDs remain reserved after reo
 });
 
 test.test("AS-013/022 definition cutover cancels old work and explicitly binds a new action revision", { skip: !nativeRuntime }, async (context) => {
-  const fixture = await createFixture(context, { outcomes: [{ outcome: "retryableFailure", effect: "none" }] });
+  const fixture = await createFixture(context, { outcomes: [{ outcome: "temporaryFailure", effect: "none" }] });
 
   await fixture.createSchedule({ kind: "interval", everyMs: 300000 });
   fixture.setTime("2026-12-15T10:05:00.000Z");

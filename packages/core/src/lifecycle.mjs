@@ -36,7 +36,7 @@ export function getTerminalGate(delivery, schedule, now, { admission = false } =
 }
 
 export function transitionDelivery(delivery, state, now, blockReason = null) {
-  return { ...delivery, state, blockReason, terminalAt: ["accepted", "expired", "failed", "canceled"].includes(state) ? now : null, deliveryRevision: increment(delivery.deliveryRevision) };
+  return { ...delivery, state, readyAttemptId: null, blockReason, terminalAt: ["accepted", "expired", "failed", "canceled"].includes(state) ? now : null, deliveryRevision: increment(delivery.deliveryRevision) };
 }
 
 export function settleDelivery(delivery, schedule, attempt, evidence, now, random) {

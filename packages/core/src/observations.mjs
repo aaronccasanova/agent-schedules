@@ -139,7 +139,7 @@ export async function inspectSchedule(store, input, schedule, now, runtime = {})
   else if (oldestUnresolvedDelivery?.state === "blocked") reason = "configurationBlocked";
   else if (schedule.evaluation?.blockReason) reason = schedule.evaluation.blockReason;
   else if (engine.status !== "running") reason = "engineUnavailable";
-  else if (oldestUnresolvedDelivery?.state === "retrying") reason = "retryBackoff";
+  else if (oldestUnresolvedDelivery?.state === "retrying" && !oldestUnresolvedDelivery.readyAttemptId && oldestUnresolvedDelivery.nextAttemptAt > now) reason = "retryBackoff";
   else if (oldestUnresolvedDelivery?.state === "inFlight") reason = "overlap";
   else if (schedule.exhausted && !oldestUnresolvedDelivery) reason = observation.deliveryCounts.accepted ? "acceptedAtBoundary" : observation.deliveryCounts.expired ? "expired" : "exhausted";
   else if (schedule.evaluation?.nextNominalAt > now) reason = "waitingForTime";

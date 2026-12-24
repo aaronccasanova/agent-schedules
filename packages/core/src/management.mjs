@@ -4,7 +4,7 @@ import { observeAction, observeDelivery, observeSchedule, summarizeAction } from
 import { getNextSelection } from "./recurrence.mjs";
 import { canonicalize, fingerprint, normalizeActionConfig, normalizeDefinition, normalizeSettings } from "./validation.mjs";
 
-export const mutationOperations = new Set(["updateInstanceSettings", "createAction", "updateAction", "createSchedule", "updateSchedule", "updateScheduleMetadata", "pauseSchedule", "resumeSchedule", "cancelSchedule", "retryDelivery", "applyDefinitions", "pruneHistory"]);
+export const mutationOperations = new Set(["updateInstanceSettings", "createAction", "updateAction", "createSchedule", "updateSchedule", "updateScheduleMetadata", "pauseSchedule", "resumeSchedule", "cancelSchedule", "retryDelivery", "signalDeliveryReady", "applyDefinitions", "pruneHistory"]);
 
 export async function executeMutation(operation, input, store, runtime, deadlineAt) {
   const intentFingerprint = fingerprint({ operation, input, instanceId: (await store.getInstance()).instanceId });
@@ -25,7 +25,7 @@ export async function executeMutation(operation, input, store, runtime, deadline
       data = await prepareMutation(operation, input, store, instance, plan, runtime);
       assertFits(buildResult(operation, input, instance.instanceId, now, data, null, now));
     } catch (error) {
-      if (!error.code || error.code === "STORAGE_UNAVAILABLE" || error.code === "ENGINE_BUSY") throw error;
+      if (error.retryable || !error.code || error.code === "STORAGE_UNAVAILABLE" || error.code === "ENGINE_BUSY") throw error;
 
       rejection = error;
       plan.changes = {};
@@ -96,6 +96,7 @@ async function prepareMutation(operation, input, store, instance, plan, runtime)
   if (operation === "createAction" || operation === "updateAction") return prepareAction(operation, input, store, plan);
   if (operation === "createSchedule") return prepareCreateSchedule(input, store, instance, plan, runtime);
   if (operation === "applyDefinitions") return prepareDefinitions(input.document, store, instance, plan, runtime);
+  if (operation === "signalDeliveryReady") return prepareReadiness(input, store, plan);
   if (operation === "retryDelivery") return prepareRetry(input, store, instance, plan);
   if (operation === "pruneHistory") return preparePrune(input, store, instance, plan);
 
@@ -244,6 +245,41 @@ async function cancelUnresolvedDeliveries(store, schedule, plan) {
   }
 }
 
+async function prepareReadiness(input, store, plan) {
+  const delivery = await requireRecord(store, "deliveries", input.deliveryId, plan);
+  const schedule = await requireRecord(store, "schedules", delivery.scheduleId, plan);
+
+  if (schedule.state === "canceled" || schedule.definitionGeneration !== delivery.definitionGeneration
+    || canonicalize(delivery.action) !== canonicalize(schedule.action)
+    || canonicalize(delivery.destination) !== canonicalize(schedule.definition.destination)) {
+    throw createError("DELIVERY_STATE_CONFLICT", "The frozen delivery binding is no longer current.");
+  }
+
+  if (delivery.lastAttemptId !== input.attemptId || delivery.readyAttemptId) {
+    throw createError("DELIVERY_STATE_CONFLICT", "This attempt is superseded or already signaled.");
+  }
+
+  const attempt = await requireRecord(store, "attempts", input.attemptId, plan);
+
+  if (attempt.deliveryId === input.deliveryId && !attempt.settledAt && delivery.state === "inFlight") {
+    throw createError("DELIVERY_STATE_CONFLICT", "The matching attempt has not settled. Retry this request.", { reason: "attemptPending" }, true);
+  }
+
+  if (delivery.state !== "retrying" || attempt.deliveryId !== input.deliveryId || attempt.outcome !== "busy"
+    || attempt.effect !== "none" || !attempt.settledAt || attempt.staleResult || delivery.nextAttemptAt <= plan.now
+    || getTerminalGate(delivery, schedule, plan.now, { admission: true }) || !canReplay(delivery, plan.now)
+    || (delivery.uncertainEffect && delivery.policies.retry.uncertainRetry === "hold")) {
+    throw createError("DELIVERY_STATE_CONFLICT", "Only a current busy refusal in backoff can be signaled.");
+  }
+
+  // The receipt, exact attempt, binding, and unchanged fallback share one conditional commit.
+  const nextDelivery = { ...delivery, readyAttemptId: input.attemptId, deliveryRevision: increment(delivery.deliveryRevision) };
+
+  addChange(plan, "deliveries", nextDelivery);
+
+  return { deliveryId: input.deliveryId, attemptId: input.attemptId, deliveryRevision: nextDelivery.deliveryRevision, nextAttemptAt: delivery.nextAttemptAt };
+}
+
 async function prepareRetry(input, store, instance, plan) {
   const delivery = await requireRecord(store, "deliveries", input.deliveryId, plan);
   const schedule = await requireRecord(store, "schedules", delivery.scheduleId, plan);
@@ -268,7 +304,7 @@ async function prepareRetry(input, store, instance, plan) {
   if (!Number.isSafeInteger(additionalAttempts) || !Number.isSafeInteger(additionalDurationMs) || (effectiveMaxAttempts !== null && !Number.isSafeInteger(effectiveMaxAttempts))) throw createError("INVALID_INPUT", "The accumulated retry grant exceeds the numeric bound.");
 
   const nextDelivery = {
-    ...delivery, state: "retrying", terminalAt: null, blockReason: null, deliveryRevision: increment(delivery.deliveryRevision),
+    ...delivery, state: "retrying", readyAttemptId: null, terminalAt: null, blockReason: null, deliveryRevision: increment(delivery.deliveryRevision),
     queuePosition: nextPosition(plan, "queue"), nextAttemptAt: plan.now, retryDeadlineAt: effectiveRetryDeadlineAt, _manualReady: true,
     retryCampaign: { campaignId: createId(), requestedAt: plan.now, additionalAttempts, additionalDurationMs, allowPossibleDuplicate: input.allowPossibleDuplicate ?? false, effectiveMaxAttempts, effectiveRetryDeadlineAt },
   };

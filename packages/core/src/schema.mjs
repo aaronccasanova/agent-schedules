@@ -167,7 +167,7 @@ const occurrenceCoverageSchema = createObjectSchema({firstOccurrenceId: createRe
 const receiptSchema = createObjectSchema({deliveryId: createReferenceSchema('ID'), acceptanceBoundary: {enum: acceptanceBoundaries}, receiverId: createStringSchema(1_024), receiptId: createStringSchema(1_024), acceptedAt: createReferenceSchema('Instant')});
 const attemptSchema = createObjectSchema({
   attemptId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), ownerEpoch: createReferenceSchema('Decimal'), admittedAt: createReferenceSchema('Instant'), startedAt: nullableInstantSchema, deadlineAt: createReferenceSchema('Instant'), settledAt: nullableInstantSchema,
-  outcome: createNullableSchema({enum: ['accepted', 'retryableFailure', 'blocked', 'permanentRejection', 'uncertain', 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
+  outcome: createNullableSchema({enum: ['accepted', 'temporaryFailure', 'blocked', 'permanentRejection', 'uncertain', 'busy', 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
 });
 const engineStatusSchema = createObjectSchema({
   status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'),
@@ -218,7 +218,7 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   Schedule: createObjectSchema({...scheduleSummaryProperties, definition: createReferenceSchema('ScheduleDefinition'), evaluation: createReferenceSchema('Evaluation'), deliveryCounts: createReferenceSchema('DeliveryCounts')}),
   CanceledScheduleTombstone: canceledScheduleSchema,
   DeliverySummary: createObjectSchema(deliverySummaryProperties),
-  Delivery: createObjectSchema({...deliverySummaryProperties, action: createReferenceSchema('ActionBinding'), destination: destinationSchema, payload: payloadSchema, policies: createReferenceSchema('Policies'), occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'), acceptanceReceipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), retryCampaign: createNullableSchema(createObjectSchema({campaignId: createReferenceSchema('ID'), requestedAt: createReferenceSchema('Instant'), additionalAttempts: integerSchema, additionalDurationMs: durationSchema, allowPossibleDuplicate: booleanSchema, effectiveMaxAttempts: createNullableSchema(positiveIntegerSchema), effectiveRetryDeadlineAt: nullableInstantSchema})), terminalAt: nullableInstantSchema}),
+  Delivery: createDeliverySchema({...deliverySummaryProperties, action: createReferenceSchema('ActionBinding'), destination: destinationSchema, payload: payloadSchema, policies: createReferenceSchema('Policies'), occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'), acceptanceReceipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), retryCampaign: createNullableSchema(createObjectSchema({campaignId: createReferenceSchema('ID'), requestedAt: createReferenceSchema('Instant'), additionalAttempts: integerSchema, additionalDurationMs: durationSchema, allowPossibleDuplicate: booleanSchema, effectiveMaxAttempts: createNullableSchema(positiveIntegerSchema), effectiveRetryDeadlineAt: nullableInstantSchema})), terminalAt: nullableInstantSchema}),
   Attempt: attemptSchema,
   EngineStatus: engineStatusSchema,
   OwnershipLoss: {
@@ -232,7 +232,7 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   },
   DefinitionsDocument: createObjectSchema({format: {const: 'agent-schedules/definitions'}, operations: {type: 'array', maxItems: 100, items: definitionsEntrySchema}}),
   MutationTombstone: createObjectSchema({requestId: createReferenceSchema('ID'), instanceId: createReferenceSchema('ID'), operation: createStringSchema(128), recordedAt: createReferenceSchema('Instant'), resourceIds: {type: 'array', items: createReferenceSchema('ID')}}),
-  MutationResult: {oneOf: ['createInstance', 'updateInstanceSettings', 'createAction', 'updateAction', 'createSchedule', 'updateSchedule', 'updateScheduleMetadata', 'pauseSchedule', 'resumeSchedule', 'cancelSchedule', 'retryDelivery', 'applyDefinitions', 'pruneHistory'].map((operation) => createReferenceSchema(`${operation}:result`))},
+  MutationResult: {oneOf: ['createInstance', 'updateInstanceSettings', 'createAction', 'updateAction', 'createSchedule', 'updateSchedule', 'updateScheduleMetadata', 'pauseSchedule', 'resumeSchedule', 'cancelSchedule', 'retryDelivery', 'signalDeliveryReady', 'applyDefinitions', 'pruneHistory'].map((operation) => createReferenceSchema(`${operation}:result`))},
   Preview: createObjectSchema({asOf: createReferenceSchema('Instant'), resolvedDefinition: createReferenceSchema('ScheduleDefinition'), action: createReferenceSchema('ActionBinding'), occurrences: {type: 'array', maxItems: 100, items: createReferenceSchema('PreviewOccurrence')}, exhausted: booleanSchema, limits: createReferenceSchema('Settings')}),
   Error: createObjectSchema({code: {enum: errorCodes}, message: createStringSchema(limits.errorMessageBytes), retryable: booleanSchema, outcome: {enum: ['noEffect', 'unknown']}, details: {...jsonSchema, 'x-maxJsonBytes': limits.errorDetailsBytes}}),
   CommandEnvelope: {...createObjectSchema({format: {const: 'agent-schedules/command'}, instanceId: createReferenceSchema('ID'), scheduleId: createReferenceSchema('ID'), definitionGeneration: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), actionId: createReferenceSchema('ID'), actionRevision: createReferenceSchema('Decimal'), scheduledAt: createReferenceSchema('Instant'), firstScheduledAt: createReferenceSchema('Instant'), lastScheduledAt: createReferenceSchema('Instant'), representedCount: createReferenceSchema('Decimal'), occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'), destination: destinationSchema, payload: payloadSchema, acceptanceBoundary: {enum: acceptanceBoundaries}, firstAttemptAt: createReferenceSchema('Instant'), expiresAt: nullableInstantSchema, replaySafetyDeadlineAt: nullableInstantSchema, attemptDeadlineAt: createReferenceSchema('Instant')}), 'x-maxJsonBytes': limits.commandEnvelopeBytes},
@@ -262,6 +262,7 @@ const operationInputSchemas = {
   inspectSchedule: createObjectSchema({scheduleId: createReferenceSchema('ID'), nominalAt: createReferenceSchema('Instant')}, ['scheduleId']),
   getDelivery: createObjectSchema({deliveryId: createReferenceSchema('ID')}),
   listDeliveries: createObjectSchema({...listProperties, scheduleId: createReferenceSchema('ID'), definitionGeneration: createReferenceSchema('Decimal'), states: createSetSchema({enum: deliveryStates}, 9), scheduledFrom: createReferenceSchema('Instant'), scheduledBefore: createReferenceSchema('Instant')}, []),
+  signalDeliveryReady: createObjectSchema({...requestProperties, deliveryId: createReferenceSchema('ID'), attemptId: createReferenceSchema('ID')}),
   retryDelivery: createObjectSchema({...requestProperties, deliveryId: createReferenceSchema('ID'), expectedDeliveryRevision: createReferenceSchema('Decimal'), additionalAttempts: positiveIntegerSchema, additionalDurationMs: positiveDurationSchema, allowPossibleDuplicate: {type: 'boolean', default: false}}, ['requestId', 'deliveryId', 'expectedDeliveryRevision']),
   getAttempt: createObjectSchema({attemptId: createReferenceSchema('ID')}),
   listAttempts: createObjectSchema({...listProperties, deliveryId: createReferenceSchema('ID'), scheduleId: createReferenceSchema('ID')}, []),
@@ -297,6 +298,7 @@ const operationDataSchemas = {
   inspectSchedule: createObjectSchema({schedule: scheduleObservationSchema, engine: createReferenceSchema('EngineStatus'), reason: {enum: inspectionReasons}, evaluation: createNullableSchema(createReferenceSchema('Evaluation')), deliveryCounts: createReferenceSchema('DeliveryCounts'), oldestUnresolvedDelivery: createNullableSchema(createReferenceSchema('DeliverySummary')), nextAttemptAt: nullableInstantSchema, lastAttempt: createNullableSchema(createReferenceSchema('Attempt')), queriedOccurrence: createNullableSchema(createObjectSchema({nominalAt: createReferenceSchema('Instant'), status: {enum: ['notSelected', 'notEvaluated', 'recorded', 'historyRetired']}, occurrenceIds: {type: 'array', maxItems: 100, items: createReferenceSchema('ID')}, deliveryIds: {type: 'array', maxItems: 100, items: createReferenceSchema('ID')}, reason: {enum: inspectionReasons}, more: booleanSchema, listQuery: createNullableSchema(createObjectSchema({operation: {const: 'listDeliveries'}, input: operationInputSchemas.listDeliveries}))}))}),
   getDelivery: createReferenceSchema('Delivery'),
   listDeliveries: createPageSchema(createReferenceSchema('DeliverySummary')),
+  signalDeliveryReady: createObjectSchema({deliveryId: createReferenceSchema('ID'), attemptId: createReferenceSchema('ID'), deliveryRevision: createReferenceSchema('Decimal'), nextAttemptAt: createReferenceSchema('Instant')}),
   retryDelivery: createReferenceSchema('Delivery'),
   getAttempt: createReferenceSchema('Attempt'),
   listAttempts: createPageSchema(createReferenceSchema('Attempt')),
@@ -319,6 +321,11 @@ export function getSchemaRegistry() {
     ...Object.values(resourceSchemas).map((schema) => [schema.$id, schema]),
     ...Object.values(operationSchemas).flatMap((schemas) => [[schemas.input.$id, schemas.input], [schemas.result.$id, schemas.result]]),
   ]);
+}
+
+function createDeliverySchema(properties) {
+  // Retained manual retry receipts can predate the first readiness grant.
+  return createObjectSchema({...properties, readyAttemptId: nullableIdSchema}, Object.keys(properties));
 }
 
 function createObjectSchema(properties, required = Object.keys(properties)) {

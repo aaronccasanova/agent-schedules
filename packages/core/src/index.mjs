@@ -363,6 +363,7 @@ export const previewSchedule = (input, context) => execute("previewSchedule", in
 export const inspectSchedule = (input, context) => execute("inspectSchedule", input, context);
 export const getDelivery = (input, context) => execute("getDelivery", input, context);
 export const listDeliveries = (input, context) => execute("listDeliveries", input, context);
+export const signalDeliveryReady = (input, context) => execute("signalDeliveryReady", input, context);
 export const retryDelivery = (input, context) => execute("retryDelivery", input, context);
 export const getAttempt = (input, context) => execute("getAttempt", input, context);
 export const listAttempts = (input, context) => execute("listAttempts", input, context);

@@ -194,7 +194,7 @@ function materialize(plan, schedule, deliveries, first, last, count, instance, i
     scheduledAt: last.scheduledAt, firstScheduledAt: first.scheduledAt, lastScheduledAt: last.scheduledAt, representedCount: count,
     createdAt: plan.now, frozenAt: null, firstAttemptAt: null, attemptCount: "0", nextAttemptAt: plan.now, expiresAt,
     retryDeadlineAt: null, acceptanceBoundary: schedule.action.acceptanceBoundary, acceptedAt: null, uncertainEffect: false,
-    blockReason: null, lastAttemptId: null, action: schedule.action, destination: schedule.definition.destination,
+    blockReason: null, lastAttemptId: null, readyAttemptId: null, action: schedule.action, destination: schedule.definition.destination,
     payload: schedule.definition.payload, policies, occurrenceCoverage: { firstOccurrenceId: first.occurrenceId, lastOccurrenceId: last.occurrenceId, representedCount: count, coalescedCount: (BigInt(count) - 1n).toString() },
     acceptanceReceipt: null, retryCampaign: null, terminalAt: null, _firstSelection: first, _lastSelection: last, _coverage: coverage,
   };

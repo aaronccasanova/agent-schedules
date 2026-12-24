@@ -380,7 +380,14 @@ function commitPlan(database, options, family, plan) {
       if (deliveryActiveCount) return { committed: false, conflict: true };
       if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries || recentDispatchCount >= instance.settings.dispatchesPerSecond) return { committed: false, capacity: true };
       if (schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration || !["waiting", "retrying"].includes(delivery.state)) return { committed: false, conflict: true };
-      if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) return { committed: false, conflict: true };
+      if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) {
+        if (!hasReadinessGrant(delivery)) return { committed: false, conflict: true };
+
+        const refusal = readRecord(database, "attempts", delivery.readyAttemptId);
+
+        if (!refusal?.settledAt || refusal.deliveryId !== delivery.deliveryId || refusal.outcome !== "busy"
+          || refusal.effect !== "none" || refusal.staleResult) return { committed: false, conflict: true };
+      }
       if (delivery.expiresAt && delivery.expiresAt <= plan.now) return { committed: false, conflict: true };
       if (delivery.retryDeadlineAt && delivery.retryDeadlineAt <= plan.now) return { committed: false, conflict: true };
 
@@ -492,10 +499,15 @@ function serializeRecord(record) {
   return JSON.stringify(stored);
 }
 
+function hasReadinessGrant(delivery) {
+  return delivery.state === "retrying" && delivery.readyAttemptId && delivery.readyAttemptId === delivery.lastAttemptId;
+}
+
 function writeRecord(database, collection, id, record) {
   const dueAt = collection === "schedules" ? record._canceledAt ?? record.evaluation?.nextNominalAt
     : collection === "attempts" ? record.deadlineAt
     : collection === "receipts" ? record.retainUntil
+    : collection === "deliveries" && hasReadinessGrant(record) ? null
     : record.terminalAt ?? record.nextAttemptAt;
 
   database.prepare(`INSERT INTO records(collection,id,position,schedule_id,delivery_id,state,due_at,active,body,token) VALUES (?,?,?,?,?,?,?,?,?,?)

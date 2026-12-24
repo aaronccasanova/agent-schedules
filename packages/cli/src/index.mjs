@@ -13,7 +13,7 @@ const commands = {
   "schedule create": "createSchedule", "schedule update": "updateSchedule", "schedule metadata": "updateScheduleMetadata",
   "schedule pause": "pauseSchedule", "schedule resume": "resumeSchedule", "schedule cancel": "cancelSchedule",
   "schedule get": "getSchedule", "schedule list": "listSchedules", "schedule preview": "previewSchedule", "schedule inspect": "inspectSchedule",
-  "delivery get": "getDelivery", "delivery list": "listDeliveries", "delivery retry": "retryDelivery",
+  "delivery get": "getDelivery", "delivery list": "listDeliveries", "delivery retry": "retryDelivery", "delivery ready": "signalDeliveryReady",
   "attempt get": "getAttempt", "attempt list": "listAttempts", "mutation status": "getMutationStatus",
   "engine status": "getEngineStatus", "engine step": "stepEngine", "engine run": "runEngine",
   "definitions validate": "validateDefinitions", "definitions apply": "applyDefinitions", "history prune": "pruneHistory",
