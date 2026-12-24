@@ -35,6 +35,11 @@ test.test("closed configuration schemas pin acceptance and targeting without req
   assert.throws(() => validateResource("DeliveryEnvelope", buildEnvelope({ acceptanceBoundary: "commandCompleted" })));
   assert.throws(() => validateResource("DeliveryEnvelope", buildEnvelope({ format: "agent-schedules/command" })));
   assert.throws(() => validateResource("DeliveryEnvelope", buildEnvelope({ payload: "x".repeat(65_536) })));
+
+  const commandReceipt = buildActionResult(buildEnvelope({ acceptanceBoundary: "commandCompleted" }));
+
+  assert.throws(() => validateResource("HttpAcknowledgment", { attemptId: "attempt-1", result: commandReceipt }));
+  assert.doesNotThrow(() => validateResource("ActionResult", commandReceipt));
 });
 
 test.test("HTTP permits only verified HTTPS or an explicit literal loopback exception", () => {

@@ -157,6 +157,16 @@ const httpActionSchema = {
     credentialRef: createReferenceSchema('ID'),
     allowInsecureLoopback: {...booleanSchema, default: false},
   }, ['kind', 'url', 'acceptanceBoundary', 'replaySafety']),
+  oneOf: [
+    {properties: {url: {type: 'string', pattern: '^[Hh][Tt][Tt][Pp][Ss]://'}}},
+    {
+      properties: {
+        url: {type: 'string', pattern: String.raw`^[Hh][Tt][Tt][Pp]://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|$)`},
+        allowInsecureLoopback: {const: true},
+      },
+      required: ['allowInsecureLoopback'],
+    },
+  ],
   'x-httpEndpoint': true,
 };
 const nominalSourceSchema = {oneOf: [
@@ -271,6 +281,7 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   DeliveryCounts: createObjectSchema(Object.fromEntries(deliveryStates.map((state) => [state, integerSchema]))),
   OccurrenceCoverage: occurrenceCoverageSchema,
   AcceptanceReceipt: receiptSchema,
+  ReceiverReceipt: createObjectSchema({...receiptSchema.properties, acceptanceBoundary: {enum: receiverBoundaries}}),
   Instance: createObjectSchema({instanceId: createReferenceSchema('ID'), storageFormat: createStringSchema(128), storageDriver: {const: 'sqlite'}, createdAt: createReferenceSchema('Instant'), controlRevision: createReferenceSchema('Decimal'), settings: createReferenceSchema('Settings'), historyId: createReferenceSchema('ID')}),
   ActionSummary: createObjectSchema(actionSummaryProperties),
   Action: createObjectSchema({...actionSummaryProperties, config: createReferenceSchema('ActionConfig'), credentialsRedacted: {const: true}}),
@@ -432,7 +443,7 @@ function createActionResultSchema(requireAcceptanceReceipt) {
       effect: {enum: ['none', 'possible', 'accepted']},
       code: createStringSchema(1_024),
       message: createStringSchema(limits.diagnosticBytes),
-      receipt: createReferenceSchema('AcceptanceReceipt'),
+      receipt: createReferenceSchema(requireAcceptanceReceipt ? 'ReceiverReceipt' : 'AcceptanceReceipt'),
     }, ['format', 'deliveryId', 'outcome', 'effect']),
     oneOf: [
       {properties: {outcome: {const: 'accepted'}, effect: {const: 'accepted'}}, required: requireAcceptanceReceipt ? ['receipt'] : []},
