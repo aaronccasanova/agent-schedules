@@ -7,6 +7,19 @@ import { createLiveIndexes, createRebindIndexes, storageFormat } from "./index.m
 
 const previousFormat = "agent-schedules/sqlite-4";
 const installationDirPath = path.resolve(import.meta.dirname, "../../..");
+const previousOutcomes = new Set(["accepted", "retryableFailure", "blocked", "permanentRejection", "uncertain", "canceledBeforeInvocation"]);
+const previousColumns = {
+  metadata: ["key", "value"],
+  instance: ["id", "body", "token"],
+  counters: ["id", "body", "token"],
+  lease: ["id", "body"],
+  records: ["collection", "id", "position", "schedule_id", "delivery_id", "state", "due_at", "active", "body", "token"],
+  dispatches: ["attempt_id", "admitted_at"],
+};
+const previousIndexes = [
+  "records_position", "records_schedule_position", "schedules_due", "calendar_refresh", "deliveries_schedule",
+  "attempts_delivery", "attempts_active", "coverage_bounds", "deliveries_retention", "receipts_retention", "schedules_retention",
+];
 
 /** Explicit offline copy. Never open the source for writing or publish an incomplete target. */
 export async function adoptSqlite(sourceManifestFilePath, destinationDirPath) {
@@ -69,22 +82,77 @@ export async function adoptSqlite(sourceManifestFilePath, destinationDirPath) {
 }
 
 function inspectSource(database, manifest) {
+  inspectSchema(database);
+
   const format = database.prepare("SELECT value FROM metadata WHERE key='format'").get()?.value;
-  const instance = JSON.parse(database.prepare("SELECT body FROM instance WHERE id=1").get().body);
+  const instance = readSingleton(database, "instance");
 
   if (format !== previousFormat || instance.storageFormat !== previousFormat || instance.storageDriver !== "sqlite"
     || instance.instanceId !== manifest.instanceId || instance.historyId !== manifest.historyId) {
     throw new Error("The sqlite-4 identity, history, or format does not match.");
   }
 
-  const lease = JSON.parse(database.prepare("SELECT body FROM lease WHERE id=1").get().body);
+  const lease = readSingleton(database, "lease");
+  const counters = readSingleton(database, "counters");
+
+  if (!instance.settings || !instance._cursorSecret || !isDecimal(lease.ownerEpoch) || !isDecimal(counters.receipts)
+    || !Object.values(counters).every(isDecimal)) throw new Error("Unsupported sqlite-4 instance, lease, or counters.");
 
   if (lease.ownerId && !(Date.parse(lease.leaseExpiresAt) <= Date.now())) throw new Error("Stop the source engine and wait for release or lease expiry.");
   if (database.prepare("PRAGMA quick_check").get().quick_check !== "ok") throw new Error("The source database failed its integrity check.");
-  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger'").get()
-    || !database.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='records_schedule_position'").get()
-    || database.prepare("SELECT 1 FROM records WHERE collection='actions' AND json_extract(body,'$.config.kind') IS NOT 'command' LIMIT 1").get()) {
-    throw new Error("Unsupported sqlite-4 schema or action.");
+  if (database.prepare("SELECT 1 FROM records WHERE collection='actions' AND json_extract(body,'$.config.kind') IS NOT 'command' LIMIT 1").get()) {
+    throw new Error("Unsupported sqlite-4 action.");
+  }
+
+  inspectAttempts(database);
+}
+
+// SQLite integrity checks do not detect a dropped table, index, or singleton.
+function inspectSchema(database) {
+  const tables = new Set(database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map((table) => table.name));
+  const readColumns = database.prepare("SELECT name,pk FROM pragma_table_info(?) ORDER BY cid");
+
+  for (const [table, expectedColumns] of Object.entries(previousColumns)) {
+    const columns = readColumns.all(table);
+    const keyLength = table === "records" ? 2 : 1;
+
+    if (!tables.has(table) || columns.length !== expectedColumns.length
+      || columns.some((column, index) => column.name !== expectedColumns[index] || column.pk !== (index < keyLength ? index + 1 : 0))) {
+      throw new Error("Unsupported sqlite-4 table.");
+    }
+  }
+
+  const indexes = new Map(database.prepare("SELECT name,tbl_name FROM sqlite_schema WHERE type='index'").all().map((index) => [index.name, index.tbl_name]));
+
+  if (previousIndexes.some((name) => indexes.get(name) !== "records") || indexes.get("dispatches_time") !== "dispatches"
+    || database.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger'").get()) throw new Error("Unsupported sqlite-4 schema.");
+}
+
+function readSingleton(database, table) {
+  const row = database.prepare(`SELECT body FROM ${table} WHERE id=1`).get();
+
+  if (!row) throw new Error("Missing sqlite-4 singleton.");
+
+  return JSON.parse(row.body);
+}
+
+function isDecimal(value) {
+  return typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value);
+}
+
+function inspectAttempts(database) {
+  const attempts = database.prepare("SELECT active,body FROM records WHERE collection='attempts'");
+
+  for (const row of attempts.iterate()) {
+    const attempt = JSON.parse(row.body);
+    const lateEvidence = attempt._lateEvidence ?? [];
+    const pending = attempt.settledAt === null && attempt.outcome === null;
+    const settled = Boolean(attempt.settledAt) && previousOutcomes.has(attempt.outcome);
+
+    if (!(row.active === 1 && pending || row.active === 0 && settled)
+      || !Array.isArray(lateEvidence) || lateEvidence.length > 2 || lateEvidence.some((evidence) => !previousOutcomes.has(evidence?.outcome))) {
+      throw new Error("Unsupported sqlite-4 attempt evidence.");
+    }
   }
 }
 

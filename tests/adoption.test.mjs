@@ -47,3 +47,113 @@ test.test("Adoption rejects unknown formats and a live lease before reserving a 
     database.close();
   }
 });
+
+for (const [problem, damage] of [
+  ["missing dispatch ledger", "DROP TABLE dispatches"],
+  ["missing record token", "ALTER TABLE records RENAME COLUMN token TO old_token"],
+  ["missing recovery index", "DROP INDEX attempts_active"],
+  ["missing counters", "DELETE FROM counters"],
+  ["malformed counters", "UPDATE counters SET body=json_set(body,'$.deliveries','unknown')"],
+  ["unknown outcome", "UPDATE records SET body=json_set(body,'$.outcome','unknown') WHERE collection='attempts'"],
+  ["unknown late outcome", "UPDATE records SET body=json_set(body,'$._lateEvidence[1].outcome','unknown') WHERE collection='attempts'"],
+  ["extra late outcome", "UPDATE records SET body=json_set(body,'$._lateEvidence[2]',json_object('outcome','retryableFailure')) WHERE collection='attempts'"],
+  ["settled attempt marked active", "UPDATE records SET active=1 WHERE collection='attempts'"],
+]) {
+  test.test(`Adoption refuses a sqlite-4 copy with ${problem} before creating a destination`, async (context) => {
+    const source = await createPreviousSource(context, damage);
+    const original = fs.readFileSync(source.databaseFilePath);
+
+    await assert.rejects(adoptSqlite(source.manifestFilePath, source.destinationDirPath), /sqlite-4/);
+    assert.equal(fs.existsSync(source.destinationDirPath), false);
+    assert.deepEqual(fs.readFileSync(source.databaseFilePath), original);
+  });
+}
+
+test.test("Adoption converts both late outcomes and preserves opaque evidence and exact receipts", async (context) => {
+  const source = await createPreviousSource(context);
+
+  await adoptSqlite(source.manifestFilePath, source.destinationDirPath);
+  const database = new sqlite.DatabaseSync(path.join(source.destinationDirPath, "instance.sqlite"), { readOnly: true });
+
+  try {
+    const attempt = JSON.parse(database.prepare("SELECT body FROM records WHERE collection='attempts'").get().body);
+
+    assert.equal(attempt.outcome, "temporaryFailure");
+    assert.deepEqual(attempt._lateEvidence.map((evidence) => evidence.outcome), ["temporaryFailure", "temporaryFailure"]);
+    assert.equal(attempt._lateEvidence[0].diagnostic, "retryableFailure");
+    assert.deepEqual(readReceipts(database), source.receipts);
+  } finally {
+    database.close();
+  }
+});
+
+test.test("Adoption preserves an unsettled attempt for recovery", async (context) => {
+  const source = await createPreviousSource(context, `
+    UPDATE records SET active=1,body=json_remove(json_set(body,'$.outcome',NULL,'$.settledAt',NULL),'$._lateEvidence') WHERE collection='attempts';
+    UPDATE records SET state='inFlight',body=json_set(body,'$.state','inFlight') WHERE collection='deliveries';
+  `);
+  const adoption = await adoptSqlite(source.manifestFilePath, source.destinationDirPath);
+  const database = new sqlite.DatabaseSync(path.join(source.destinationDirPath, "instance.sqlite"), { readOnly: true });
+
+  try {
+    const attempt = database.prepare("SELECT active,body FROM records WHERE collection='attempts'").get();
+
+    assert.equal(adoption.convertedAttempts, 0);
+    assert.equal(attempt.active, 1);
+    assert.equal(JSON.parse(attempt.body).outcome, null);
+    assert.deepEqual(readReceipts(database), source.receipts);
+  } finally {
+    database.close();
+  }
+});
+
+// Model the previous schema locally. The cross-commit verification script also
+// exercises the actual sqlite-4 writer against a separate clean checkout.
+async function createPreviousSource(context, changes) {
+  let now = Date.parse("2025-12-31T23:59:59Z");
+  const fixture = await createDeliveryFixture(context, {
+    clock: { now: () => now, monotonicNow: () => performance.now() },
+    adapter: () => ({ outcome: "temporaryFailure", effect: "possible" }),
+  });
+
+  await fixture.createAction("script");
+  await fixture.createSchedule("hourly", "script", { payload: "retryableFailure" });
+  now += 1000;
+  assert.equal((await fixture.call("stepEngine")).attemptsSettled, 1);
+
+  const manifestFilePath = fixture.context.instanceManifestFilePath;
+  const manifest = JSON.parse(fs.readFileSync(manifestFilePath, "utf8"));
+  const destinationDirPath = path.join(path.dirname(manifestFilePath), "target");
+  const database = new sqlite.DatabaseSync(fixture.databaseFilePath);
+
+  try {
+    manifest.storageFormat = "agent-schedules/sqlite-4";
+    fs.writeFileSync(manifestFilePath, JSON.stringify(manifest));
+    database.exec(`
+      DROP INDEX attempts_active_position;
+      DROP INDEX deliveries_live_position;
+      DROP INDEX deliveries_live_state;
+      DROP INDEX deliveries_schedule_queue;
+      DROP INDEX deliveries_queue;
+      DROP INDEX failed_delivery_retry;
+      UPDATE metadata SET value='agent-schedules/sqlite-4' WHERE key='format';
+      UPDATE instance SET body=json_set(body,'$.storageFormat','agent-schedules/sqlite-4');
+      UPDATE records SET body=json_set(body,'$.outcome','retryableFailure','$._lateEvidence',
+        json_array(json_object('outcome','retryableFailure','diagnostic','retryableFailure'),json_object('outcome','retryableFailure')))
+        WHERE collection='attempts';
+    `);
+    const receipts = readReceipts(database);
+
+    if (changes) database.exec(changes);
+
+    assert.equal(database.prepare("PRAGMA quick_check").get().quick_check, "ok");
+
+    return { manifestFilePath, databaseFilePath: fixture.databaseFilePath, destinationDirPath, receipts };
+  } finally {
+    database.close();
+  }
+}
+
+function readReceipts(database) {
+  return database.prepare("SELECT id,body,token FROM records WHERE collection='receipts' ORDER BY id").all();
+}
