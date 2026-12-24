@@ -1,0 +1,41 @@
+# Idle engine measurements and wakeups
+
+An idle foreground engine sleeps for at most one second between reconciliation passes. It wakes sooner for the two-second lease renewal, the next nominal occurrence, retry backoff, pacing, expiration, retry duration, a finite replay horizon, either attempt clock, or a stop deadline. It yields between bounded pages. Reaching the end of a queue of skipped deliveries ends the scan. A bounded step can finish without waiting for future work.
+
+Stop, local settlement, and management changes interrupt the wait. A change observed during a read stays pending until the next pass. The SQLite driver creates an empty `<database>.change` file on foreground startup and touches it after a management commit. This file is optional and contains no durable state. Watching the write-ahead log directly can deliver events before a commit is visible. A failed notification leaves the commit intact. Missed events, unavailable watchers, and sleep recover through durable reconciliation, subject to continuing ownership.
+
+Every wake prompts another check of stored work. An unrelated write cannot authorize an early retry. Only a committed readiness grant for the matching busy attempt can waive backoff, and all other admission gates still apply.
+
+## CPU use
+
+Run `node scripts/measure-idle.mjs` in an isolated checkout. For the baseline, copy the same script into the baseline checkout's `scripts` directory. It creates and removes temporary SQLite instances and injects a successful command stub. A controlled clock advances a one-minute interval by one minute per bounded step, then cancels the schedule. The empty case skips scheduling. The script checks the actual accepted delivery and settled attempt counts, starts a second scheduler on the real clock, and verifies no unresolved deliveries, active attempts, or next evaluation.
+
+Each sample reports process CPU time divided by elapsed time as a percentage of one core. The three consecutive ten-second samples follow a two-second warmup. Setup and history creation occur before sampling. The comparison uses Node 26.15.0 and SQLite 3.54.1 on macOS arm64 (Apple M1 Max).
+
+| Retained deliveries and attempts, each | Before, `8fcf133` |
+| ---: | --- |
+| 0 | 5.946%, 6.053%, 5.593% |
+| 1,000 | 22.316%, 22.333%, 19.974% |
+| 5,000 | 26.299%, 27.066%, 26.960% |
+
+This measures idle process cost. Current unresolved work, dispatch throughput, and host load can change the result. The command stub exercises scheduling without starting child processes during history creation.
+
+## SQLite plans
+
+[History pagination tests](../tests/history-pagination.test.mjs) capture the driver's prepared statements and check `EXPLAIN QUERY PLAN`. At `8fcf133`, both recovery statements searched `records_position` by collection alone. Each could traverse every retained record. The new plans use the following indexes.
+
+| Read | Ordered index |
+| --- | --- |
+| Active attempts | `attempts_active_position`, restricted to active attempts |
+| Recovery deliveries | `deliveries_live_position`, restricted to unresolved deliveries |
+| Dispatch candidates | `deliveries_queue`, restricted to waiting and retrying deliveries |
+| Unresolved delivery upper bound and page | `deliveries_live_state`, by collection and state |
+| Same reads with an exact schedule | `deliveries_schedule`, by collection, schedule, and state |
+
+The tests cover `retrying` alone and a set of `retrying`, `waiting`, and `blocked` with and without an exact schedule. SQLite merges one ordered range per requested state with `UNION ALL`. The upper bound uses a covering index. None of these plans requires a table scan or temporary sort. Other filters retain their existing candidate limits.
+
+## Latency and timing checks
+
+At `aedf538`, [the idle tests](../tests/engine-idle.test.mjs) measured a 2,001 ms first renewal with a 10,000 ms lease. Three independent child processes created due schedules. The delay from each recorded mutation cutoff to stub invocation was 9, 6, and 6 ms. Idle stop completed in 0.48 ms. Disabling the watcher and same-store notifications forced periodic pickup in 1,022 ms. These are local observations, with no real-time guarantee.
+
+The tests also interrupt the final read before sleep, release a single occupied slot through settlement, drain full pages of paused deliveries, and exercise an unrelated wake during backoff. Controlled clocks check pacing, expiration, retry duration, and each attempt deadline with the other clock frozen. These checks do not simulate every filesystem or establish actual machine suspend behavior.
