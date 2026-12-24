@@ -132,4 +132,23 @@ A handler returns the inner `result` directly. Use `validateActionResult(value, 
 
 When changing commit pins, update receipt-mode scripts and result consumers to the new spelling `temporaryFailure`. The former spelling is invalid. Exit mode keeps ignoring stdout. A nonzero exit alone cannot prove that nothing happened.
 
+## Diagnose an attempt
+
+Read `getAttempt` or `attempt get` with the delivery's `lastAttemptId`. When `diagnostic` is empty, these common `code` values can help. Check `outcome`, `effect`, and the current delivery before deciding whether to retry. A no-effect result describes only that attempt.
+
+| Code | What to check |
+| --- | --- |
+| `HTTP_CREDENTIAL_INVALID` | Check the configured file or provider and token format. Repair the credential, then explicitly retry the blocked delivery. |
+| `HTTP_TLS_UNTRUSTED` | Verify the endpoint hostname, certificate chain, and trust settings. Repair TLS before retrying. |
+| `HTTP_CREDENTIAL_UNAVAILABLE`, `HTTP_CONNECTION_FAILED` | Lookup or connection failed before transmission. Check provider or endpoint availability and let the engine handle backoff. |
+| `HTTP_ACK_UNAVAILABLE` | The connection closed, the status wasn't 200, or the response couldn't be read within the protocol limits. Check the receiver's records even for a redirect or 503. |
+| `HTTP_INVALID_ACK` | The response body failed validation. Check JSON, the current attempt ID, delivery ID, outcome spelling, and receipt boundary. |
+| `HANDLER_RESULT_UNAVAILABLE` | The handler threw or returned no valid result. Check its logs and durable records for this delivery. |
+| `COMMAND_INVALID_RESULT` | A receipt-mode command exited successfully without a valid result. Check stdout for one complete result using the current vocabulary. |
+| `RECEIVER_RESULT` | HTTP or a handler returned a valid nonacceptance result. Read `outcome` and `effect` to decide whether the delivery needs repair, reconciliation, or normal backoff. Only `busy` can qualify for readiness. |
+
+For an uncertain attempt, reconcile by `(instanceId, deliveryId)` before authorizing a possible duplicate. Fixing an acknowledgment doesn't undo a submission.
+
+## Recover publications
+
 For durable publication, recover accepted publications from the publisher's retained history on reconnect or cursor loss. Reconcile outstanding deliveries, deduplicate overlap with live events, and report gaps beyond retention. Querying pending deliveries alone misses already accepted work. An in-memory event or a live subscription cannot satisfy a durable handoff.

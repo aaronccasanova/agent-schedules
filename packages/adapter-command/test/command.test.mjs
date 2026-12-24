@@ -119,6 +119,7 @@ test.test("receipt mode rejects the former failure spelling and contradictory bu
 
     assert.equal(receiptResult.outcome, "uncertain");
     assert.equal(receiptResult.effect, "possible");
+    assert.equal(receiptResult.code, "COMMAND_INVALID_RESULT");
 
     const exitResult = await executeCommand(buildCommandConfig(source), buildEnvelope());
 

@@ -51,6 +51,7 @@ test.test("one fresh POST per attempt, rotating bearer tokens, and replay after 
 
   assert.equal(first.outcome, "uncertain");
   assert.equal(first.effect, "possible");
+  assert.equal(first.code, "HTTP_ACK_UNAVAILABLE");
   assert.equal(second.outcome, "accepted");
   assert.equal(second.receipt.receiptId, "published-1");
   assert.equal(publications.size, 1);
@@ -93,9 +94,9 @@ test.test("a bare, incomplete, mismatched, malformed, oversized, or redirected a
   const result = buildActionResult(envelope);
   const acknowledgment = { attemptId: envelope.attemptId, result };
   const validBody = JSON.stringify(acknowledgment);
-  const replies = [
-    (response) => response.end(),
+  const unavailableReplies = [
     (response) => response.writeHead(204).end(),
+    (response) => response.writeHead(503).end(),
     (response) => response.writeHead(302, { location: "/other" }).end(validBody),
     (response) => response.writeHead(409).end(validBody),
     (response) => response.writeHead(200, { "content-type": "text/html" }).end(validBody),
@@ -104,6 +105,14 @@ test.test("a bare, incomplete, mismatched, malformed, oversized, or redirected a
     (response) => response.end(validBody + " ".repeat(8_192)),
     (response) => { response.write(validBody); response.end(" ".repeat(8_192)); },
     (response) => { response.writeHead(200, { "content-length": Buffer.byteLength(validBody) + 1 }); response.end(validBody); },
+  ];
+  const invalidReplies = [
+    (response) => response.end(),
+    (response) => response.end("{"),
+    (response) => response.end(JSON.stringify({
+      attemptId: envelope.attemptId,
+      result: { format: result.format, deliveryId: envelope.deliveryId, outcome: "retryableFailure", effect: "none" },
+    })),
     (response) => response.end(validBody.replace('"attemptId":', '"attemptId":"prior","attemptId":')),
     (response) => response.end(validBody + validBody),
     (response) => response.end(Buffer.concat([Buffer.from(validBody), Buffer.from([0xff])])),
@@ -116,6 +125,7 @@ test.test("a bare, incomplete, mismatched, malformed, oversized, or redirected a
     (response) => response.end(validBody.replace("published-1", "secret-token")),
     (response) => response.end(validBody.replace("published-1", "")),
   ];
+  const replies = [...unavailableReplies, ...invalidReplies];
   let calls = 0;
   const config = await startReceiver(context, async (request, response) => {
     await readEnvelope(request);
@@ -127,6 +137,7 @@ test.test("a bare, incomplete, mismatched, malformed, oversized, or redirected a
     const evidence = await executeAction({ ...config, credentialRef: "receiver" }, envelope, buildContext(), registrations);
 
     assert.equal(evidence.outcome, "uncertain", reply.toString());
+    assert.equal(evidence.code, unavailableReplies.includes(reply) ? "HTTP_ACK_UNAVAILABLE" : "HTTP_INVALID_ACK", reply.toString());
     assert.equal(evidence.effect, "possible");
     assert.ok(!evidence.receipt);
     assert.equal(calls, index + 1);

@@ -125,6 +125,7 @@ test.test("handler results cannot change identity, omit the promised receipt, or
   for (const handler of [
     () => { throw new Error("sensitive"); },
     () => Promise.reject(new Error("sensitive")),
+    () => undefined,
     () => ({ ...base, outcome: "accepted", effect: "accepted" }),
     () => ({ ...base, outcome: "canceledBeforeInvocation", effect: "none" }),
     () => ({ ...base, outcome: "retryableFailure", effect: "none" }),
@@ -140,6 +141,7 @@ test.test("handler results cannot change identity, omit the promised receipt, or
 
     assert.equal(evidence.outcome, "uncertain");
     assert.equal(evidence.effect, "possible");
+    assert.equal(evidence.code, "HANDLER_RESULT_UNAVAILABLE");
     assert.ok(!JSON.stringify(evidence).includes("sensitive"));
   }
 
@@ -149,6 +151,7 @@ test.test("handler results cannot change identity, omit the promised receipt, or
 
     assert.equal(evidence.outcome, outcome);
     assert.equal(evidence.effect, effect);
+    assert.equal(evidence.code, "RECEIVER_RESULT");
     assert.ok(!JSON.stringify(evidence).includes("sensitive"));
   }
 });
