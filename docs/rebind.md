@@ -32,7 +32,7 @@ The first five nominal selections in `occurrences` start after the stored `compl
 | Conflict | Next step |
 | --- | --- |
 | `partialEvaluation` | Let the engine finish the current range. Address capacity blockers first. |
-| `unresolvedDelivery` | Repair and retry blocked work on its original binding if possible. If the action can never succeed, use a full `update` only if you intend to cancel all unresolved work and start a new evaluation. |
+| `unresolvedDelivery` | Let pending work drain. Repair and retry blocked work on its original binding if possible. If the action can never succeed, use a full `update` only if you intend to cancel all unresolved work and start a new evaluation. |
 | `activeAttempt` | Wait for settlement, deadline, or recovery, even if the delivery is already terminal. |
 | `manualRetryLoss` | Review all affected failures and decide whether to retry them on the old binding or relinquish that option. |
 

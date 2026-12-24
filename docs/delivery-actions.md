@@ -134,7 +134,7 @@ When changing commit pins, update receipt-mode scripts and result consumers to t
 
 ## Diagnose an attempt
 
-Read `getAttempt` or `attempt get` with the delivery's `lastAttemptId`. When `diagnostic` is empty, these common `code` values can help. Check `outcome`, `effect`, and the current delivery before deciding whether to retry. A no-effect result describes only that attempt.
+Pass the delivery's `lastAttemptId` as `attemptId` to `getAttempt` or `attempt get`. When `diagnostic` is empty, these common `code` values can help. Check `outcome`, `effect`, and the current delivery before deciding whether to retry. A no-effect result describes only that attempt.
 
 | Code | What to check |
 | --- | --- |

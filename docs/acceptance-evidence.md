@@ -4,6 +4,15 @@ This draft is **not accepted as conforming**. CLI and snapshot installation test
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
 
+## Delivery review follow-up
+
+On December 23, 2026, clean commit `0b028526698a156559b03c6273987a381893d116` passed the build, all **331 tests with zero failures or skips**, and the offline adoption comparison against `8fcf133` using the Node 26.15.0 environment below.
+
+- [CLI credential tests](../tests/host.test.mjs) verified exact bearer headers for raw, LF, CRLF, and maximum-length tokens. Malformed or oversized files sent no request. A host provider returning a newline still fails validation.
+- [Adoption tests](../tests/adoption.test.mjs) distinguished a live lease, an occupied destination, and invalid JSON on stderr without exposing file paths or input.
+- [Rebind tests](../tests/rebind.test.mjs) confirmed that a blocked attempt and its buffer prevent a binding change. Full replacement canceled both deliveries and selected the next recurring time after cutover.
+- [HTTP](../packages/adapter-http/test/http.test.mjs), [handler](../packages/core/test/actions.test.mjs), and [command](../packages/adapter-command/test/command.test.mjs) checks verified the [documented attempt codes](delivery-actions.md#diagnose-an-attempt), including invalid acknowledgments and lost replies.
+
 ## Issues #14 and #15 delivery and idle recovery
 
 On December 23, 2026, clean commit `ad919ac823eaf004e9f0899929f5f3048786e538` passed the build and **328 tests with zero failures or skips**. The host used macOS arm64, Apple M1 Max, Node 26.15.0, native Temporal, SQLite 3.54.1, time-zone data 2026e and `agent-schedules/sqlite-5`. The tests used disposable instances, synthetic input and loopback receivers. No model inference or live service was involved.
