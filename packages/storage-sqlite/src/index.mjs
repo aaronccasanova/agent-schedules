@@ -160,6 +160,7 @@ export function createLiveIndexes(database) {
 
 function createStore(database, options) {
   let closed = false;
+  const changeListeners = new Set();
 
   const store = {
     driver: "sqlite",
@@ -170,6 +171,29 @@ function createStore(database, options) {
 
       closed = true;
       database.close();
+    },
+    watchChanges(wake) {
+      changeListeners.add(wake);
+
+      // A WAL write can be observed before COMMIT becomes visible. Watch a
+      // distinct post-commit hint instead. No scheduler state lives in it.
+      const changeFilePath = `${options.databaseFilePath}.change`;
+      let watcher;
+
+      try {
+        if (!fs.existsSync(changeFilePath)) fs.closeSync(fs.openSync(changeFilePath, "wx", 0o600));
+        if (fs.lstatSync(changeFilePath).isFile()) {
+          watcher = fs.watch(changeFilePath, wake);
+          watcher.on("error", () => watcher.close());
+        }
+      } catch {
+        // A missing or unusable hint only costs latency until reconciliation.
+      }
+
+      return () => {
+        changeListeners.delete(wake);
+        watcher?.close();
+      };
     },
     async getInstance() { return readSingleton(database, "instance"); },
     async getCounters() { return readSingleton(database, "counters"); },
@@ -263,6 +287,10 @@ function createStore(database, options) {
         AND (length(position)>length(?) OR (length(position)=length(?) AND position>?))
         AND (length(position)<length(?) OR (length(position)=length(?) AND position<=?))
         ORDER BY length(position),position LIMIT ?`).all(afterPosition, afterPosition, afterPosition, upperPosition, upperPosition, upperPosition, limit).map(parseRecord);
+    },
+    async getNextEvaluationAt(now) {
+      return database.prepare(`SELECT min(due_at) AS dueAt FROM records
+        WHERE collection='schedules' AND state='enabled' AND due_at>?`).get(now).dueAt;
     },
     async getDueSchedules({ now, afterPosition = "0", limit = 100 }) {
       const select = (position) => database.prepare(`SELECT body,token FROM records WHERE collection='schedules' AND state='enabled' AND due_at <= ?
@@ -371,7 +399,16 @@ function createStore(database, options) {
         return true;
       });
     },
-    async commitManagement(plan) { return commitPlan(database, options, "management", plan); },
+    async commitManagement(plan) {
+      const commit = commitPlan(database, options, "management", plan);
+
+      if (commit.committed) {
+        for (const wake of changeListeners) wake();
+        signalChange(options.databaseFilePath);
+      }
+
+      return commit;
+    },
     async commitEvaluation(plan) { return commitPlan(database, options, "evaluation", plan); },
     async admitAttempt(plan) { return commitPlan(database, options, "admission", plan); },
     async settleAttempt(plan) { return commitPlan(database, options, "settlement", plan); },
@@ -380,6 +417,27 @@ function createStore(database, options) {
   };
 
   return store;
+}
+
+function signalChange(databaseFilePath) {
+  let descriptor;
+
+  try {
+    descriptor = fs.openSync(`${databaseFilePath}.change`, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const status = fs.fstatSync(descriptor);
+
+    if (!status.isFile() || status.nlink !== 1) return;
+
+    const now = new Date();
+
+    fs.futimesSync(descriptor, now, now);
+  } catch {
+    // The hint may be absent. Notification cannot change a committed result.
+  } finally {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+  }
 }
 
 function commitPlan(database, options, family, plan) {
@@ -408,10 +466,12 @@ function commitPlan(database, options, family, plan) {
       const activeCount = countActiveAttempts(database);
       const scheduleActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND schedule_id=?").get(schedule.scheduleId).count;
       const deliveryActiveCount = database.prepare("SELECT count(*) AS count FROM records WHERE collection='attempts' AND active=1 AND delivery_id=?").get(delivery.deliveryId).count;
-      const recentDispatchCount = database.prepare("SELECT count(*) AS count FROM dispatches WHERE admitted_at > ?").get(addTime(plan.now, -1000)).count;
+      const limitingDispatch = database.prepare(`SELECT admitted_at FROM dispatches WHERE admitted_at>?
+        ORDER BY admitted_at DESC LIMIT 1 OFFSET ?`).get(addTime(plan.now, -1000), instance.settings.dispatchesPerSecond - 1);
 
       if (deliveryActiveCount) return { committed: false, conflict: true };
-      if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries || recentDispatchCount >= instance.settings.dispatchesPerSecond) return { committed: false, capacity: true };
+      if (limitingDispatch) return { committed: false, capacity: true, nextDispatchAt: addTime(limitingDispatch.admitted_at, 1000) };
+      if (activeCount >= instance.settings.maxActiveAttempts || scheduleActiveCount >= delivery.policies.maxConcurrentDeliveries) return { committed: false, capacity: true };
       if (schedule.state !== "enabled" || schedule.definitionGeneration !== delivery.definitionGeneration || !["waiting", "retrying"].includes(delivery.state)) return { committed: false, conflict: true };
       if (delivery.nextAttemptAt && delivery.nextAttemptAt > plan.now) {
         if (!hasReadinessGrant(delivery)) return { committed: false, conflict: true };

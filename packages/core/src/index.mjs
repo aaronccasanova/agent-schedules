@@ -34,7 +34,7 @@ export function createScheduler(options = {}) {
     clock: options.clock ?? { now: () => Date.now(), monotonicNow: () => performance.now() },
     adapter: options.adapter, random: options.random ?? Math.random,
     resolveZonedSelections: options.resolveZonedSelections, fault: options.fault,
-    yield: () => timers.setImmediate(), wait: options.wait ?? ((milliseconds) => timers.setTimeout(milliseconds)),
+    yield: () => timers.setImmediate(), wait: options.wait ?? ((milliseconds, signal) => timers.setTimeout(milliseconds, undefined, { signal })),
   };
 
   return {

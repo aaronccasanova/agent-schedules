@@ -39,6 +39,11 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   let attemptsSettled = 0;
   let stoppedReason = "stopped";
   let recoveryPosition = "0";
+  let deliveryWakeAt = Infinity;
+  let dispatchWakeAt = Infinity;
+  const blockedScheduleIds = new Set();
+  let wakePending = false;
+  let waitController;
   let dispatchPosition = owner.lastDeliveryPosition ?? "0";
   let dispatchWrapped = dispatchPosition === "0";
   const dispatchStartingPosition = dispatchPosition;
@@ -58,6 +63,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
       if (!stopRequested) {
         stopRequested = true;
         stopDeadline = runtime.clock.monotonicNow() + 5000;
+        wake();
       }
 
       return completion;
@@ -84,8 +90,38 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
     return result;
   }
 
-  async function runLoop() {
+  // Latch changes during reads as well as during the timer. A wake grants
+  // no admission rights. Every pass rechecks durable eligibility.
+  function wake() {
+    wakePending = true;
+    waitController?.abort();
+  }
+
+  async function waitForWork(milliseconds) {
+    if (wakePending || milliseconds <= 0) {
+      wakePending = false;
+      await runtime.wait(0);
+      return;
+    }
+
+    waitController = new AbortController();
+
     try {
+      await runtime.wait(Math.ceil(milliseconds), waitController.signal);
+    } catch (error) {
+      if (error.name !== "AbortError" || !waitController.signal.aborted) throw error;
+    } finally {
+      waitController = null;
+      wakePending = false;
+    }
+  }
+
+  async function runLoop() {
+    let stopWatching;
+
+    try {
+      if (!step) stopWatching = store.watchChanges?.(wake);
+
       while (!failure) {
         const now = getNow(runtime.clock);
         const monotonicNow = runtime.clock.monotonicNow();
@@ -105,10 +141,15 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
         const instance = await store.getInstance();
 
-        await recoverAttempts(now);
-        recoveryPosition = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
+        const attempts = await recoverAttempts(now);
+        const recovery = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
 
-        let progressed = false;
+        if (recoveryPosition === "0") deliveryWakeAt = Infinity;
+
+        deliveryWakeAt = Math.min(deliveryWakeAt, recovery.nextWakeAt);
+        recoveryPosition = recovery.nextPosition;
+
+        let progressed = recoveryPosition !== "0";
 
         if (!stopRequested && attemptsStarted < maximumAttempts) {
           if (!refreshComplete) {
@@ -130,7 +171,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
               if (refresh.committed) refreshPosition = schedule.position;
             }
 
-            progressed = !refreshComplete;
+            progressed ||= !refreshComplete;
           }
 
           const lease = await store.getLease();
@@ -138,10 +179,13 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
           const schedules = await store.getDueSchedules({ now, afterPosition: lease.lastSchedulePosition, limit: 1 });
 
-          if (schedules[0]) {
+          if (schedules[0] && !blockedScheduleIds.has(schedules[0].scheduleId)) {
             const evaluation = await evaluateScheduleSafely(store, schedules[0], instance, owner, runtime, now);
 
-            progressed ||= evaluation.committed && evaluation.progressed && !evaluation.capacityBlocked;
+            // Walk past a blocked schedule, but stop once the due cursor wraps
+            // to the first blocker. Settlement or a later wake starts a new scan.
+            if (evaluation.committed && evaluation.capacityBlocked) blockedScheduleIds.add(schedules[0].scheduleId);
+            progressed ||= evaluation.committed && (evaluation.progressed || evaluation.capacityBlocked);
 
             if (evaluation.materializedQueuePosition && BigInt(evaluation.materializedQueuePosition) > BigInt(dispatchWrapUpperPosition)) {
               dispatchWrapUpperPosition = evaluation.materializedQueuePosition;
@@ -162,6 +206,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             if (failure || attemptsStarted >= maximumAttempts || active.size >= instance.settings.maxActiveAttempts) break;
 
             if (step && dispatchWrapped && dispatchStartingPosition !== "0" && BigInt(delivery.queuePosition) > BigInt(dispatchWrapUpperPosition)) break;
+
+            const previousPosition = dispatchPosition;
 
             dispatchPosition = delivery.queuePosition;
             scanned += 1;
@@ -185,6 +231,13 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
               if (!admissionCommit?.committed || failure) releaseHostCall(reservation);
             }
 
+            if (admissionCommit.nextDispatchAt) {
+              dispatchWakeAt = Date.parse(admissionCommit.nextDispatchAt);
+              dispatchPosition = previousPosition;
+              scanned -= 1;
+              break;
+            }
+
             if (!admissionCommit.committed) continue;
 
             // A concurrent settlement can lose ownership while this claim is committing.
@@ -196,6 +249,10 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             attemptsStarted += 1;
             progressed = true;
 
+            // A first admission may establish a retry-duration deadline
+            // behind the current recovery cursor.
+            if (admission.delivery.retryDeadlineAt) deliveryWakeAt = Math.min(deliveryWakeAt, Date.parse(admission.delivery.retryDeadlineAt));
+
             const controller = new AbortController();
             const invocation = { controller, reservation, admittedMonotonicAt, promise: null };
 
@@ -203,17 +260,16 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
             invocation.promise = invokeDelivery(admission, invocation).finally(() => {
               releaseHostCall(reservation);
               active.delete(admission.attempt.attemptId);
+              wake();
             });
           }
 
           if (failure) break;
-          if (scanned) await store.advanceDispatchCursor(owner, now, dispatchPosition);
-          if (scanned === instance.settings.admissionBatchSize || (step && !dispatchWrapped && scanned > 0)) progressed = true;
+          if (scanned && dispatchPosition !== lease.lastDeliveryPosition) await store.advanceDispatchCursor(owner, now, dispatchPosition);
 
-          if (!step && scanned < instance.settings.admissionBatchSize) {
-            dispatchPosition = "0";
-            dispatchWrapped = false;
-          }
+          const moreCandidates = scanned === instance.settings.admissionBatchSize || (!dispatchWrapped && scanned > 0);
+
+          progressed ||= dispatchWakeAt === Infinity && moreCandidates;
         }
 
         if (step && !active.size && (!progressed || attemptsStarted >= maximumAttempts)) {
@@ -221,11 +277,31 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
           break;
         }
 
-        await runtime.wait(progressed ? 0 : 25);
+        if (progressed) {
+          await runtime.wait(0);
+          continue;
+        }
+
+        // Finished one complete sweep. A full skipped page alone must never
+        // restart it. Only new work, a deadline, or reconciliation can do so.
+        const nextEvaluationAt = stopRequested || step ? null : await store.getNextEvaluationAt(now);
+        const utcDeadline = Math.min(attempts.utcDeadline, nextEvaluationAt ? Date.parse(nextEvaluationAt) : Infinity, deliveryWakeAt, dispatchWakeAt);
+        const elapsedDeadline = Math.min(attempts.elapsedDeadline, deadlineAt, stopDeadline, heartbeatAt + 2000);
+
+        blockedScheduleIds.clear();
+        dispatchWakeAt = Infinity;
+        if (!step) {
+          dispatchPosition = "0";
+          dispatchWrapped = true;
+        }
+
+        await waitForWork(Math.min(1000, utcDeadline - runtime.clock.now(), elapsedDeadline - runtime.clock.monotonicNow()));
       }
     } catch (error) {
       failure ??= createEngineFailure(error, owner);
     } finally {
+      stopWatching?.();
+
       for (const [attemptId, invocation] of active) {
         uncertainAttemptIds.add(attemptId);
         abandonInvocation(invocation);
@@ -233,7 +309,7 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
       // Aborting a command normally resolves promptly. Unknown adapters cannot block shutdown forever.
       try {
-        await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
+        if (active.size) await Promise.race([Promise.allSettled([...active.values()].map((invocation) => invocation.promise)), runtime.wait(250)]);
       } catch (error) {
         failure ??= createEngineFailure(error, owner);
       }
@@ -283,13 +359,19 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
   async function recoverAttempts(now) {
     const attempts = await store.getActiveAttempts();
+    let utcDeadline = Infinity;
+    let elapsedDeadline = Infinity;
 
     for (const attempt of attempts) {
       const invocation = active.get(attempt.attemptId);
       const delivery = await store.getRecord("deliveries", attempt.deliveryId);
       const elapsed = invocation && runtime.clock.monotonicNow() - invocation.admittedMonotonicAt >= delivery.policies.retry.attemptTimeoutMs;
 
-      if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) continue;
+      if (attempt.ownerEpoch === owner.ownerEpoch && attempt.deadlineAt > now && !elapsed) {
+        utcDeadline = Math.min(utcDeadline, Date.parse(attempt.deadlineAt));
+        if (invocation) elapsedDeadline = Math.min(elapsedDeadline, invocation.admittedMonotonicAt + delivery.policies.retry.attemptTimeoutMs);
+        continue;
+      }
 
       if (invocation) {
         abandonInvocation(invocation);
@@ -299,6 +381,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
 
       if (await settleEvidence(store, owner, attempt.attemptId, { outcome: "uncertain", effect: "possible", code: "RECOVERY_UNCERTAIN", diagnostic: "The invocation has no timely confirmed settlement.", receipt: null }, runtime, now)) attemptsSettled += 1;
     }
+
+    return { utcDeadline, elapsedDeadline };
   }
 
   async function invokeDelivery(admission, invocation) {
@@ -453,14 +537,19 @@ function getOwnershipLoss(error, owner) {
 }
 
 async function reconcileDeliveries(store, instance, owner, runtime, now, afterPosition) {
-  let deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
-
-  if (!deliveries.length && afterPosition !== "0") deliveries = await store.getRecoveryDeliveries({ limit: instance.settings.admissionBatchSize });
+  const deliveries = await store.getRecoveryDeliveries({ afterPosition, limit: instance.settings.admissionBatchSize });
+  let nextWakeAt = Infinity;
 
   for (const delivery of deliveries) {
     const schedule = await store.getRecord("schedules", delivery.scheduleId);
 
     if (schedule.state === "paused") continue;
+
+    const retryAt = ["waiting", "retrying"].includes(delivery.state) ? delivery.nextAttemptAt : null;
+
+    for (const deadline of [retryAt, delivery.expiresAt, delivery.retryDeadlineAt, getReplaySafetyDeadline(delivery)]) {
+      if (deadline && deadline > now) nextWakeAt = Math.min(nextWakeAt, Date.parse(deadline));
+    }
 
     const terminalGate = getTerminalGate(delivery, schedule, now, { admission: delivery.state !== "inFlight" });
     const mustHold = delivery.state !== "inFlight" && (!canReplay(delivery, now)
@@ -486,7 +575,10 @@ async function reconcileDeliveries(store, instance, owner, runtime, now, afterPo
     await store.reconcileDeliveries(plan);
   }
 
-  return deliveries.at(-1)?.position ?? "0";
+  return {
+    nextPosition: deliveries.length === instance.settings.admissionBatchSize ? deliveries.at(-1).position : "0",
+    nextWakeAt,
+  };
 }
 
 async function prepareAdmission(store, delivery, instance, owner, registrations, now) {
