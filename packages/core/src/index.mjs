@@ -175,12 +175,19 @@ async function executeRead(operation, input, store, instance, runtime) {
   }
   if (operation === "validateDefinitions") {
     const plan = createPlan(instance, await store.getCounters(), now);
-    const prepared = await prepareDefinitions(input.document, store, instance, plan, runtime);
+    const prepared = await prepareDefinitions(input.document, store, instance, plan, runtime, { preview: true });
+    const schedules = new Map(prepared.schedules.map((schedule) => [schedule.scheduleId, schedule]));
     const previews = [];
 
-    for (const schedule of prepared.schedules) previews.push(await previewDefinition({ definition: schedule.definition, asOf: now }, store, instance, runtime));
+    for (const entry of input.document.operations) {
+      const rebindPreview = prepared.rebindPreviews.get(entry.scheduleId);
 
-    return { valid: true, operations: input.document.operations.map((entry) => ({ kind: entry.kind, scheduleId: entry.scheduleId })), previews };
+      previews.push(rebindPreview ?? await previewDefinition({ definition: schedules.get(entry.scheduleId).definition, asOf: now }, store, instance, runtime));
+    }
+
+    const valid = previews.every((preview) => !preview.conflicts?.length);
+
+    return { valid, operations: input.document.operations.map((entry) => ({ kind: entry.kind, scheduleId: entry.scheduleId })), previews };
   }
 
   throw createError("INVALID_INPUT", "Unsupported operation.");

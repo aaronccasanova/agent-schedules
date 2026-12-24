@@ -231,9 +231,15 @@ const engineStatusSchema = createObjectSchema({
 const canceledScheduleSchema = createObjectSchema({scheduleId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), controlRevision: createReferenceSchema('Decimal'), definitionGeneration: createReferenceSchema('Decimal'), state: {const: 'canceled'}, canceledAt: createReferenceSchema('Instant'), retired: {const: true}});
 const scheduleObservationSchema = {oneOf: [createReferenceSchema('Schedule'), createReferenceSchema('CanceledScheduleTombstone')]};
 const scheduleSummaryObservationSchema = {oneOf: [createReferenceSchema('ScheduleSummary'), createReferenceSchema('CanceledScheduleTombstone')]};
+const failureRevisionsSchema = {type: 'array', items: createReferenceSchema('FailureRevision'), uniqueItems: true};
 const definitionsEntrySchema = {oneOf: [
   createObjectSchema({kind: {const: 'create'}, scheduleId: createReferenceSchema('ID'), definition: createReferenceSchema('ScheduleDefinitionInput'), metadata: {...createReferenceSchema('ScheduleMetadataInput'), default: {}}, state: {enum: ['enabled', 'paused'], default: 'enabled'}}, ['kind', 'scheduleId', 'definition']),
   createObjectSchema({kind: {const: 'update'}, scheduleId: createReferenceSchema('ID'), expectedControlRevision: createReferenceSchema('Decimal'), definition: createReferenceSchema('ScheduleDefinitionInput')}),
+  createObjectSchema({
+    kind: {const: 'rebind'}, scheduleId: createReferenceSchema('ID'), expectedControlRevision: createReferenceSchema('Decimal'),
+    action: createObjectSchema(definitionProperties.action.properties), destination: destinationSchema,
+    relinquishManualRetry: {...failureRevisionsSchema, default: []},
+  }, ['kind', 'scheduleId', 'expectedControlRevision', 'action']),
 ]};
 const requestProperties = {requestId: createReferenceSchema('ID')};
 const scheduleControlProperties = {...requestProperties, scheduleId: createReferenceSchema('ID'), expectedControlRevision: createReferenceSchema('Decimal')};
@@ -285,6 +291,19 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
     }),
     'x-maxJsonBytes': 2_048,
   },
+  FailureRevision: createObjectSchema({deliveryId: createReferenceSchema('ID'), deliveryRevision: createReferenceSchema('Decimal')}),
+  RebindPreview: createObjectSchema({
+    kind: {const: 'rebind'}, asOf: createReferenceSchema('Instant'), scheduleId: createReferenceSchema('ID'),
+    state: {enum: ['enabled', 'paused']}, effectiveAt: createReferenceSchema('Instant'), changed: booleanSchema,
+    previousAction: createReferenceSchema('ActionBinding'), previousDestination: destinationSchema,
+    action: createReferenceSchema('ActionBinding'), resolvedDefinition: createReferenceSchema('ScheduleDefinition'),
+    previousDefinitionGeneration: createReferenceSchema('Decimal'), definitionGeneration: createReferenceSchema('Decimal'),
+    completedThrough: nullableSelectionSchema, nextNominalAt: nullableInstantSchema, overdueSince: nullableInstantSchema,
+    moreOverdue: booleanSchema, occurrences: {type: 'array', maxItems: 5, items: createReferenceSchema('NominalSelection')},
+    exhausted: booleanSchema, affectedFailures: {...failureRevisionsSchema, maxItems: 100},
+    expiredFailures: {...failureRevisionsSchema, maxItems: 100}, moreFailures: booleanSchema,
+    conflicts: {type: 'array', items: {enum: ['partialEvaluation', 'unresolvedDelivery', 'activeAttempt', 'manualRetryLoss']}},
+  }),
   DefinitionsDocument: createObjectSchema({format: {const: 'agent-schedules/definitions'}, operations: {type: 'array', maxItems: 100, items: definitionsEntrySchema}}),
   MutationTombstone: createObjectSchema({requestId: createReferenceSchema('ID'), instanceId: createReferenceSchema('ID'), operation: createStringSchema(128), recordedAt: createReferenceSchema('Instant'), resourceIds: {type: 'array', items: createReferenceSchema('ID')}}),
   MutationResult: {oneOf: ['createInstance', 'updateInstanceSettings', 'createAction', 'updateAction', 'createSchedule', 'updateSchedule', 'updateScheduleMetadata', 'pauseSchedule', 'resumeSchedule', 'cancelSchedule', 'retryDelivery', 'signalDeliveryReady', 'applyDefinitions', 'pruneHistory'].map((operation) => createReferenceSchema(`${operation}:result`))},
@@ -373,8 +392,17 @@ const operationDataSchemas = {
   getEngineStatus: createReferenceSchema('EngineStatus'),
   stepEngine: createObjectSchema({attemptsStarted: integerSchema, attemptsSettled: integerSchema, uncertainAttemptIds: {type: 'array', items: createReferenceSchema('ID')}, remainingDue: booleanSchema, nextEvaluationAt: nullableInstantSchema, stoppedReason: createStringSchema(128), engine: createReferenceSchema('EngineStatus')}),
   runEngine: createObjectSchema({engine: createReferenceSchema('EngineStatus'), uncertainAttemptIds: {type: 'array', items: createReferenceSchema('ID')}}),
-  validateDefinitions: createObjectSchema({valid: {const: true}, operations: {type: 'array', maxItems: 100, items: createObjectSchema({kind: {enum: ['create', 'update']}, scheduleId: createReferenceSchema('ID')})}, previews: {type: 'array', maxItems: 100, items: createReferenceSchema('Preview')}}),
-  applyDefinitions: createObjectSchema({schedules: {type: 'array', maxItems: 100, items: createReferenceSchema('Schedule')}}),
+  validateDefinitions: createObjectSchema({
+    valid: booleanSchema,
+    operations: {type: 'array', maxItems: 100, items: createObjectSchema({kind: {enum: ['create', 'update', 'rebind']}, scheduleId: createReferenceSchema('ID')})},
+    previews: {type: 'array', maxItems: 100, items: {oneOf: [createReferenceSchema('Preview'), createReferenceSchema('RebindPreview')]}},
+  }),
+  applyDefinitions: createObjectSchema({
+    schedules: {type: 'array', maxItems: 100, items: createReferenceSchema('Schedule')},
+    rebindings: {type: 'array', maxItems: 100, items: createObjectSchema({
+      scheduleId: createReferenceSchema('ID'), changed: booleanSchema, relinquishedManualRetry: failureRevisionsSchema,
+    })},
+  }, ['schedules']),
   pruneHistory: createObjectSchema({removedAttempts: integerSchema, removedDeliveries: integerSchema, retiredSchedules: integerSchema, retiredReceipts: integerSchema, hasMore: booleanSchema}),
 };
 

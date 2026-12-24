@@ -115,7 +115,7 @@ export async function createSqliteStore(options) {
     `);
 
     createLiveIndexes(database);
-
+    createRebindIndexes(database);
     database.prepare("INSERT INTO metadata VALUES ('format', ?)").run(storageFormat);
     database.prepare("INSERT INTO instance VALUES (1, ?, ?)").run(JSON.stringify(options.instance), crypto.randomUUID());
     database.prepare("INSERT INTO counters VALUES (1, ?, ?)").run(JSON.stringify({ receipts: options.initialReceipt ? "1" : "0" }), crypto.randomUUID());
@@ -155,6 +155,17 @@ export function createLiveIndexes(database) {
       WHERE ${liveDeliveryFilter};
     CREATE INDEX deliveries_queue ON records(collection,length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition'))
       WHERE collection='deliveries' AND state IN ('waiting','retrying');
+  `);
+}
+
+// Keep both inspection and the transaction guard independent of unrelated
+// history. Nonexpiring failures sort after all supported UTC instants.
+export function createRebindIndexes(database) {
+  database.exec(`
+    CREATE INDEX failed_delivery_retry ON records(
+      schedule_id, json_extract(body,'$.definitionGeneration'),
+      coalesce(json_extract(body,'$.expiresAt'),'~'), id, json_extract(body,'$.deliveryRevision')
+    ) WHERE collection='deliveries' AND state='failed' AND coalesce(json_extract(body,'$._retiring'),0)=0;
   `);
 }
 
@@ -242,6 +253,12 @@ function createStore(database, options) {
       return database.prepare(`SELECT body,token FROM records INDEXED BY coverage_bounds WHERE collection IN ('deliveries','retired') AND schedule_id=?
         AND json_extract(body,'$._coverage.maximumAt')>=? AND json_extract(body,'$._coverage.minimumAt')<=?
         LIMIT 200`).all(scheduleId, nominalAt, nominalAt).map(parseRecord);
+    },
+    async getRebindState(scope) {
+      return readRebindState(database, scope);
+    },
+    async getExpiredFailures(scope) {
+      return readFailureRevisions(database, scope, true);
     },
     async getRetentionCandidates(collection, { before, now, limit }) {
       const predicates = {
@@ -456,6 +473,14 @@ function commitPlan(database, options, family, plan) {
         : readRecord(database, expectation.collection, expectation.id);
 
       if ((current?._token ?? null) !== expectation.token) return { committed: false, conflict: true };
+    }
+
+    // The schedule token above fences evaluation progress, even when control
+    // revision stays unchanged. Delivery and attempt changes need their own check.
+    for (const guard of plan.rebindGuards ?? []) {
+      const current = readRebindState(database, guard.scope);
+
+      if (JSON.stringify(current) !== JSON.stringify(guard.observed)) return { committed: false, conflict: true };
     }
 
     if (family === "admission") {
@@ -734,6 +759,27 @@ function assertOwner(database, owner, now, operation) {
   };
 
   throw error;
+}
+
+function readRebindState(database, scope) {
+  const activeAttempt = database.prepare(`SELECT 1 FROM records INDEXED BY attempts_active
+    WHERE collection='attempts' AND active=1 AND schedule_id=? LIMIT 1`).get(scope.scheduleId);
+
+  return {
+    hasActiveAttempt: Boolean(activeAttempt),
+    hasUnresolvedDelivery: countUnresolved(database, scope.scheduleId) > 0,
+    affectedFailures: readFailureRevisions(database, scope, false),
+  };
+}
+
+function readFailureRevisions(database, scope, expired) {
+  return database.prepare(`SELECT id AS deliveryId, json_extract(body,'$.deliveryRevision') AS deliveryRevision
+    FROM records INDEXED BY failed_delivery_retry
+    WHERE collection='deliveries' AND state='failed' AND coalesce(json_extract(body,'$._retiring'),0)=0
+      AND schedule_id=? AND json_extract(body,'$.definitionGeneration')=?
+      AND coalesce(json_extract(body,'$.expiresAt'),'~') ${expired ? "<=" : ">"} ?
+    ORDER BY coalesce(json_extract(body,'$.expiresAt'),'~'),id LIMIT ?`)
+    .all(scope.scheduleId, scope.definitionGeneration, scope.now, scope.limit).map((failure) => ({ ...failure }));
 }
 
 function countActiveAttempts(database) {

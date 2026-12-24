@@ -1,6 +1,7 @@
 import { addChange, addExpectation, addTime, assertDeadline, assertFits, assertRevision, buildResult, createError, createId, createPlan, getNow, increment, nextPosition, stripInternal, unresolvedStates } from "./common.mjs";
 import { canReplay, getEffectiveMaxAttempts, getTerminalGate, transitionDelivery } from "./lifecycle.mjs";
 import { observeAction, observeDelivery, observeSchedule, summarizeAction } from "./observations.mjs";
+import { prepareRebind } from "./rebind.mjs";
 import { getNextSelection } from "./recurrence.mjs";
 import { canonicalize, fingerprint, normalizeActionConfig, normalizeDefinition, normalizeSettings } from "./validation.mjs";
 
@@ -62,19 +63,48 @@ export function replayReceipt(receipt, intentFingerprint, operation, input, now)
   return { ...receipt.result, replayed: true };
 }
 
-export async function prepareDefinitions(document, store, instance, plan, runtime) {
+export async function prepareDefinitions(document, store, instance, plan, runtime, { preview = false } = {}) {
   const schedules = [];
+  const rebindings = [];
+  const rebindPreviews = new Map();
 
   for (const entry of document.operations) {
-    const operation = entry.kind === "create" ? "createSchedule" : "updateSchedule";
-    const input = { ...entry };
+    try {
+      if (entry.kind === "rebind") {
+        const schedule = await requireRecord(store, "schedules", entry.scheduleId, plan);
 
-    delete input.kind;
+        if (schedule.state === "canceled") throw createError("SCHEDULE_CANCELED", "The schedule ID is permanently canceled.");
 
-    schedules.push(await prepareMutation(operation, input, store, instance, plan, runtime));
+        assertRevision(entry.expectedControlRevision, schedule.controlRevision);
+
+        const action = buildActionBinding(await resolveAction(entry.action, store, plan));
+        const prepared = await prepareRebind({ entry, schedule, action, store, instance, plan, runtime, preview });
+
+        if (preview) rebindPreviews.set(entry.scheduleId, prepared);
+        else {
+          schedules.push(prepared.schedule);
+          rebindings.push(prepared.rebinding);
+        }
+
+        continue;
+      }
+
+      const operation = entry.kind === "create" ? "createSchedule" : "updateSchedule";
+      const input = { ...entry };
+
+      delete input.kind;
+
+      schedules.push(await prepareMutation(operation, input, store, instance, plan, runtime));
+    } catch (error) {
+      if (error.outcome === "noEffect") error.details = { ...error.details, scheduleId: entry.scheduleId };
+
+      throw error;
+    }
   }
 
-  return { schedules };
+  if (preview) return { schedules, rebindPreviews };
+
+  return rebindings.length ? { schedules, rebindings } : { schedules };
 }
 
 async function prepareMutation(operation, input, store, instance, plan, runtime) {

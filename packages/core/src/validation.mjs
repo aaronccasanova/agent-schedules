@@ -42,6 +42,16 @@ export function validateInput(operation, input) {
     const scheduleIds = normalizedInput.document.operations.map((entry) => entry.scheduleId);
 
     if (new Set(scheduleIds).size !== scheduleIds.length) throw createValidationError('INVALID_INPUT', 'Definition entries must have unique schedule IDs.');
+
+    for (const entry of normalizedInput.document.operations) {
+      if (entry.kind !== 'rebind') continue;
+
+      const deliveryIds = entry.relinquishManualRetry.map((failure) => failure.deliveryId);
+
+      if (new Set(deliveryIds).size !== deliveryIds.length) throw createValidationError('INVALID_INPUT', 'Manual retry authorization must name each delivery only once.');
+
+      entry.relinquishManualRetry.sort((left, right) => left.deliveryId < right.deliveryId ? -1 : left.deliveryId > right.deliveryId ? 1 : 0);
+    }
   }
 
   if ((operation === 'createAction' || operation === 'updateAction') && normalizedInput.config.kind === 'command' && normalizedInput.config.resultMode === undefined) {
