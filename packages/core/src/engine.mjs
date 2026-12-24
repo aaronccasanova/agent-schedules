@@ -39,6 +39,8 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
   let attemptsSettled = 0;
   let stoppedReason = "stopped";
   let recoveryPosition = "0";
+  let recoveryVersion;
+  let recoveryObservedAt;
   let deliveryWakeAt = Infinity;
   let dispatchWakeAt = Infinity;
   const blockedScheduleIds = new Set();
@@ -146,12 +148,24 @@ export async function startEngineSession(store, runtime, { maximumAttempts = Inf
         const instance = await store.getInstance();
 
         const attempts = await recoverAttempts(now);
-        const recovery = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
+        const version = recoveryPosition === "0" ? await store.getRecoveryVersion?.() : undefined;
 
-        if (recoveryPosition === "0") deliveryWakeAt = Infinity;
+        // Capture the version before page one. A concurrent change behind the
+        // cursor must invalidate this sweep, even if its wake hint was lost.
+        if (now < recoveryObservedAt) recoveryVersion = undefined;
+        recoveryObservedAt = now;
 
-        deliveryWakeAt = Math.min(deliveryWakeAt, recovery.nextWakeAt);
-        recoveryPosition = recovery.nextPosition;
+        if (version == null || version !== recoveryVersion || Date.parse(now) >= deliveryWakeAt) {
+          if (recoveryPosition === "0") {
+            recoveryVersion = version;
+            deliveryWakeAt = Infinity;
+          }
+
+          const recovery = await reconcileDeliveries(store, instance, owner, runtime, now, recoveryPosition);
+
+          deliveryWakeAt = Math.min(deliveryWakeAt, recovery.nextWakeAt);
+          recoveryPosition = recovery.nextPosition;
+        }
 
         let progressed = recoveryPosition !== "0";
 

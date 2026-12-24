@@ -6,6 +6,14 @@ Stop, local settlement, and management changes interrupt the wait. A change obse
 
 Every wake prompts another check of stored work. An unrelated write cannot authorize an early retry. Only a committed readiness grant for the matching busy attempt can waive backoff, and all other admission gates still apply.
 
+## Deferred retries
+
+When all retries are in backoff, SQLite checks the existing `schedules_due` index for waiting or retrying deliveries due now and for null due times, including readiness grants. An empty result skips the queue walk. When either range has a candidate, dispatch still follows queue order and rechecks admission.
+
+The engine computes the earliest delivery deadline during a complete recovery sweep. It can reuse that result until the deadline, a backward clock change, or a change to stored work. SQLite pairs `PRAGMA data_version` for commits from other connections with a local revision for work writes on the same connection. Lease renewals leave the local revision alone. The engine reads the version before the first page so a write behind the cursor invalidates the sweep even if the notification is lost. A new owner always starts with a fresh sweep. Drivers without a recovery version continue to read each page.
+
+Active attempts, due schedules, binding changes, dispatch eligibility, and lease renewal still get checked independently. Startup and changes can still require a pass over unresolved work. A queue with due but paused or otherwise ineligible entries can still require an ordered scan.
+
 ## CPU use
 
 Run `node scripts/measure-idle.mjs` in an isolated checkout. For the baseline, copy the same script into the baseline checkout's `scripts` directory. It creates and removes temporary SQLite instances and injects a successful command stub. A controlled clock advances a one-minute interval by one minute per bounded step, then cancels the schedule. The empty case skips scheduling. The script checks the actual accepted delivery and settled attempt counts, starts a second scheduler on the real clock, and verifies no unresolved deliveries, active attempts, or next evaluation.

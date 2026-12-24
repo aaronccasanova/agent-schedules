@@ -173,6 +173,7 @@ export function createRebindIndexes(database) {
 
 function createStore(database, options) {
   let closed = false;
+  let localWorkRevision = 0;
   const changeListeners = new Set();
 
   const store = {
@@ -329,10 +330,24 @@ function createStore(database, options) {
       return schedules.length ? schedules : select("0");
     },
     async getEligibleDeliveries({ now, afterQueuePosition = "0", limit = 100 }) {
+      // Queue order makes a negative search visit every deferred retry. Probe
+      // both due-time ranges first, including grants stored with a null time.
+      const due = database.prepare(`SELECT 1 FROM records INDEXED BY schedules_due
+        WHERE collection='deliveries' AND state IN ('waiting','retrying') AND due_at IS NULL
+        UNION ALL SELECT 1 FROM records INDEXED BY schedules_due
+        WHERE collection='deliveries' AND state IN ('waiting','retrying') AND due_at<=? LIMIT 1`).get(now);
+
+      if (!due) return [];
+
       return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_queue WHERE collection='deliveries' AND state IN ('waiting','retrying')
         AND (due_at IS NULL OR due_at<=?)
         AND (length(json_extract(body,'$.queuePosition'))>length(?) OR (length(json_extract(body,'$.queuePosition'))=length(?) AND json_extract(body,'$.queuePosition')>?))
         ORDER BY length(json_extract(body,'$.queuePosition')),json_extract(body,'$.queuePosition') LIMIT ?`).all(now, afterQueuePosition, afterQueuePosition, afterQueuePosition, limit).map(parseRecord);
+    },
+    async getRecoveryVersion() {
+      // data_version observes other connections only. Local work writes also
+      // invalidate a sweep, but lease renewal and cursor writes do not.
+      return `${localWorkRevision}:${database.prepare("PRAGMA data_version").get().data_version}`;
     },
     async getRecoveryDeliveries({ afterPosition = "0", limit = 100 }) {
       return database.prepare(`SELECT body,token FROM records INDEXED BY deliveries_live_position WHERE ${liveDeliveryFilter}
@@ -427,7 +442,7 @@ function createStore(database, options) {
       });
     },
     async commitManagement(plan) {
-      const commit = commitPlan(database, options, "management", plan);
+      const commit = commitWork("management", plan);
 
       if (commit.committed) {
         for (const notify of changeListeners) notify();
@@ -437,14 +452,21 @@ function createStore(database, options) {
 
       return commit;
     },
-    async commitEvaluation(plan) { return commitPlan(database, options, "evaluation", plan); },
-    async admitAttempt(plan) { return commitPlan(database, options, "admission", plan); },
-    async settleAttempt(plan) { return commitPlan(database, options, "settlement", plan); },
-    async reconcileDeliveries(plan) { return commitPlan(database, options, "reconciliation", plan); },
-    async pruneHistory(plan) { return commitPlan(database, options, "retention", plan); },
+    async commitEvaluation(plan) { return commitWork("evaluation", plan); },
+    async admitAttempt(plan) { return commitWork("admission", plan); },
+    async settleAttempt(plan) { return commitWork("settlement", plan); },
+    async reconcileDeliveries(plan) { return commitWork("reconciliation", plan); },
+    async pruneHistory(plan) { return commitWork("retention", plan); },
   };
 
   return store;
+
+  function commitWork(family, plan) {
+    // Invalidate even if COMMIT succeeds and reporting its result fails.
+    localWorkRevision += 1;
+
+    return commitPlan(database, options, family, plan);
+  }
 }
 
 function signalChange(databaseFilePath) {
