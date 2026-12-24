@@ -61,6 +61,21 @@ Conditional edits require the current control or delivery revision. `delivery re
 
 A bare successful command exit proves command completion only. Other acceptance boundaries require the action's structured receipt. A valid receipt parser cannot establish that a real receiver fulfills its declared durable handoff or activates an agent. Test the actual integration separately.
 
+## Recover after a busy refusal
+
+Use [a receiver](delivery-actions.md) that can explicitly refuse before submission. If it reports `busy` with effect `none`, backoff runs normally. When the intended recipient returns, find its deliveries even if your integration restarted without saving their IDs.
+
+```sh
+agent-schedules delivery list --instance /absolute/state/instance.json --input '{"states":["retrying"]}'
+agent-schedules attempt get --instance /absolute/state/instance.json --input '{"attemptId":"attempt-1"}'
+agent-schedules delivery get --instance /absolute/state/instance.json --input '{"deliveryId":"delivery-7"}'
+agent-schedules delivery ready --instance /absolute/state/instance.json --input '{"requestId":"ready-1","deliveryId":"delivery-7","attemptId":"attempt-1"}'
+```
+
+Replace the sample IDs with each matching delivery's `deliveryId` and `lastAttemptId`. Follow `nextCursor` with `{"cursor":"..."}` until null. Verify the last refusal and the destination before signaling. A returning recipient may match several deliveries. Each needs its own request. The owner checks eligibility again and preserves the fallback even if the schedule is paused.
+
+Retry a lost response or `attemptPending` with the same request and ID. A later attempt needs a fresh signal. For a routing change, [preview a rebind](rebind.md). To switch an existing command instance to this build, follow [offline adoption](adoption.md) first.
+
 ## Library
 
 ```js
@@ -74,4 +89,4 @@ console.log(status);
 await engine.stop();
 ```
 
-Named operation exports use `(input, context)` and return the same envelopes. `createScheduler` supports injected clocks, random source, adapter, time-zone resolver, and fault hooks for controlled testing. A caller-supplied store remains caller-owned. The engine closes stores it opens.
+Named operation exports use `(input, context)` and return the same envelopes. Supply host registrations through `startEngine(context, {}, options)`, `stepEngine(input, context, options)` or `execute("stepEngine", input, context, options)`. `createScheduler` supports injected clocks, random source, adapter, time-zone resolver, and fault hooks for controlled testing. A caller-supplied store remains caller-owned. The engine closes stores it opens.

@@ -1,6 +1,6 @@
 # Implementation boundaries
 
-The shared core owns validation, intent fingerprints, recurrence, lifecycle decisions, and envelopes. The SQLite driver exposes targeted reads and conditional transaction plans. It does not deserialize and rewrite the whole instance for each operation. Command execution is isolated behind an adapter. CLI parsing does not duplicate scheduling policy.
+The shared core owns validation, intent fingerprints, recurrence, lifecycle decisions, and envelopes. The SQLite driver exposes targeted reads and conditional transaction plans. It does not deserialize and rewrite the whole instance for each operation. The engine dispatches by the pinned action kind. Command execution and HTTP transport use built-in adapters. Handler implementations and bearer providers come from a per-run host snapshot. CLI parsing does not duplicate scheduling policy.
 
 ## Persistence and ownership
 
@@ -18,11 +18,15 @@ Manual retry rejects a delivery whose prior attempt remains active, even when du
 
 A risky finite-deduplication replay persists a private invocation-start deadline on its attempt. Storage rechecks it immediately before invocation. The command adapter also checks it after credential loading and before spawning. Explicit unsafe replay, repeat-safe actions, unbounded deduplication, and known-no-effect retries have no such guard. The deadline limits when an invocation may begin. It does not invalidate a timely invocation's later acceptance.
 
-Storage format `agent-schedules/sqlite-4` includes these persisted safety facts and the required schedule-position history index. Earlier formats, including `sqlite-3`, are rejected without changing their data. There is no migration or compatibility path.
+Storage format `agent-schedules/sqlite-5` adds the live recovery, queue and failure-review indexes and protects the new action and attempt vocabulary against older writers. Ordinary opens refuse other formats. [Adoption](adoption.md) creates a new copy from a stopped sqlite-4 instance. [Rebinding](rebind.md) is a separate management operation.
+
+The foreground loop watches a best-effort management change file and waits for the next relevant deadline, with at most one second between reconciliation passes. Only a durable signal for the latest busy attempt can waive backoff. See [query plans and measured idle behavior](idle.md).
+
+The host tracks at most 256 outstanding handler or credential-bound invocations per loaded engine module across runs and steps. Eight abandoned calls to the same function suspend further admissions for it until one settles. Timed-out code can continue running. Releasing an engine slot does not terminate a function. Use a supervisor and a separate process for untrusted or blocking work. See [receiver requirements](delivery-actions.md).
 
 ## Bounds and cleanup
 
-Input and output envelopes are limited to 1 MiB. Exact-schedule delivery and attempt lists capture the last retained position for that schedule and scan its indexed records before counting toward the page limit. The partial `records_schedule_position` index covers records with a non-null schedule association and orders by collection, schedule ID, decimal position length, and position. Actions and mutation receipts do not enter this index. Other filters apply after the scoped candidate budget, so they may still produce empty continuation pages. Unscoped lists preserve their collection-wide candidate budget. Continuation binds operation, history identity, selection, and the captured upper creation position. Numeric decimal positions remain strings and use numeric ordering.
+Input and output envelopes are limited to 1 MiB. Exact-schedule delivery and attempt lists capture the last retained position for that schedule and scan its indexed records before counting toward the page limit. The partial `records_schedule_position` index covers records with a non-null schedule association and orders by collection, schedule ID, decimal position length, and position. Actions and mutation receipts do not enter this index. A nonempty selector of unresolved delivery states further narrows the upper bound and the page before counting, with or without a schedule. Other filters apply after the candidate budget and can still produce empty continuation pages. Continuation binds operation, history identity, selection, and the captured upper creation position. Numeric decimal positions remain strings and use numeric ordering.
 
 Retention queries use dedicated partial time indexes. Large terminal delivery histories retire in bounded chunks. Detail becomes unavailable before its evidence is removed, preventing manual retry against an incomplete history. Compact request and canceled-schedule identity tombstones persist. Cleanup reports possible additional work when removing a delivery can make its canceled schedule eligible.
 
@@ -34,11 +38,8 @@ A bounded dispatch step retains its one-wrap traversal but extends its wrap boun
 
 ## Remaining contract alignment
 
-Two observation details still need explicit alignment before this draft can claim complete conformance:
-
-- The prose requires exposing the finite replay-safety deadline in inspection, but the complete Delivery field list omits it. The command envelope already carries it. Adding a Delivery field is proposed.
-- `queriedOccurrence.reason` needs an explicit skipped/expired disposition vocabulary. The current closed reason list has `expired` but no `skipped`.
+Delivery inspection now exposes the finite replay-safety deadline. One observation detail remains open. `queriedOccurrence.reason` needs an explicit skipped/expired disposition vocabulary. The current closed reason list has `expired` but no `skipped`.
 
 Historical coverage retains the pinned time rule and compact spans of original nominal-to-UTC mappings. A new span begins when an offset/branch changes or a matching date is omitted. This preserves interval and calendar interiors across definition and zone-data changes without enumerating every old occurrence or loading old time-zone data. Pending latest reductions retain their mapping prefix across transactions. Compact retired coverage distinguishes retired detail from a never-selected instant. New zone data applies only beyond the persisted nominal cursor. Each coverage object has a 10,000-span bound. Exceeding it blocks that schedule without advancing past unrecorded work; changing its definition starts a new generation. Native Temporal integration validation remains pending.
 
-Concrete HTTP and MCP Events adapters remain follow-on work. No harness activation, external delivery service, infrastructure configuration, or host-suspension acceptance has been performed by this implementation.
+Loopback HTTP and the optional MCP Events check use synthetic receivers. They do not establish real harness activation or actual host suspension behavior.

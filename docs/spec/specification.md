@@ -1,6 +1,6 @@
 # Agent Schedules behavioral specification
 
-Implementation baseline, December 15, 2026. This document, [interface](interface.md), [architecture](architecture.md), and [acceptance](acceptance.md) form the contract at the Git commit containing them. MUST and MUST NOT identify requirements. Examples illustrate those requirements. An unresolved contradiction must be reported rather than silently resolved by weakening a guarantee.
+Delivery actions, December 23, 2026. This document, [interface](interface.md), [architecture](architecture.md), and [acceptance](acceptance.md) form the contract at the Git commit containing them. MUST and MUST NOT identify requirements. Examples illustrate those requirements. An unresolved contradiction must be reported rather than silently resolved by weakening a guarantee.
 
 There is no semantic versioning or backward-compatibility promise. Consumers pin Git commits. Any later commit may change behavior, APIs, CLI arguments, envelopes, or storage. Format identifiers detect incompatibility, not a promise to support old formats. Migration, compatibility shims, release automation, and deprecation periods are not required. An implementation MUST reject unsupported stored formats without modifying them.
 
@@ -8,7 +8,7 @@ There is no semantic versioning or backward-compatibility promise. Consumers pin
 
 Agent Schedules durably retains a time rule, action, and opaque payload, then pursues delivery obligations under explicit timing and failure policies. Agents, humans, and programs manage the same capabilities through tools, a CLI, and a library.
 
-The first implementation includes a reusable core, SQLite driver, foreground engine, complete CLI, machine-readable interfaces, source/snapshot distribution, and command actions. One-time, interval, and structured calendar rules are required. HTTP and MCP Events have extension boundaries in the architecture document. Their concrete adapters are follow-on work, not substitutes for shipping the required core and command path.
+The core, SQLite driver, foreground engine, CLI, schemas, and self-contained snapshots support one-time, interval, and structured calendar rules. Commands and HTTP are built in. An embedding host can also register named handlers. A schedule cannot supply executable handler code. MCP Events is an optional integration outside the scheduling core.
 
 The core is independent of Agent Inbox, agent harnesses, model providers, and hosted services. A command may wake an idle agent, enqueue input for a busy one, start a new agent, execute a script, or bridge another transport. A script can be the entire destination. Target interpretation, presentation, consumer checkpoints, relevance decisions, and assessment of task progress belong to integrations.
 
@@ -19,6 +19,8 @@ Acceptance means the selected action boundary was reached. Command completion, d
 An instance is a durable scheduling scope serving many clients and agents. Its default deployment has one active engine, not one engine per agent. Separate instances support distinct trust or operational needs. The code checkout, instance storage, engine, client, agent session, and event subscription have independent lifetimes.
 
 Closing a client or agent session MUST NOT delete schedules. One foreground engine may be supervised once by launchd or systemd. Neither individual schedules nor ordinary CLI operations install operating-system jobs. Embedded operation must meet the same ownership and recovery contract.
+
+A foreground owner MUST wake for relevant local completions, committed changes from other processes, and stop. Bound sleep by renewal, due work, backoff, expiry, retry and attempt deadlines, pacing, safety horizons and a periodic reconciliation interval. Recover from missed notifications. Do not repeatedly poll skipped pages or scan retained terminal history to discover live work. A bounded step does not wait for future work. A notification alone grants no permission to retry.
 
 All runners may be unavailable and hosts may sleep. The engine cannot dispatch then. It MUST reconcile on startup, after relevant changes, and periodically while running. Timers and filesystem notifications improve latency. Durable evaluation positions and obligations determine recovery.
 
@@ -36,7 +38,7 @@ An attempt is durably admitted before external invocation. Immediately before in
 | Attempt | One bounded invocation of a delivery, with unique ID, owner epoch, deadline, and evidence |
 | Mutation receipt | Request identity, canonical intent fingerprint, and the original committed result |
 
-Control revisions and definition generations are increasing decimal strings. Engine evaluation does not increment either. Metadata and actual pause/resume transitions increment only the control revision. Definition replacement increments both. Cancel increments the control revision and makes the ID terminal. Repeating an already satisfied pause/resume/cancel operation with a new request ID is a no-op with its own receipt and unchanged revision, after its revision precondition succeeds.
+Control revisions and definition generations are increasing decimal strings. Engine evaluation does not increment either. Metadata and actual pause/resume transitions increment only the control revision. Full definition replacement and an actual binding change each increment both. Cancel increments the control revision and makes the ID terminal. Repeating an already satisfied pause/resume/cancel operation with a new request ID is a no-op with its own receipt and unchanged revision, after its revision precondition succeeds.
 
 Occurrence identities are deterministic within a definition generation. Interval identity includes its ordinal relative to the anchor. Calendar identity includes the selected local date/time and ambiguity branch. It MUST NOT rely only on the resolved instant: different nominal selections can resolve to the same instant. Equal resolved instants are ordered by nominal identity as defined in the interface. Coalescing can represent both without confusing them with duplicate evaluation.
 
@@ -68,6 +70,14 @@ Updating an interval with the same duration and an omitted anchor preserves its 
 Pause stops evaluation/materialization, claims, and retries while retaining cursor and work. Already admitted effects may finish. Resume uses the retained position and applies recovery policies to elapsed time. Cancel stops future claims, marks unresolved work canceled, and excludes further evaluation. Control operations cannot retract an already admitted external effect.
 
 Hand-authored definitions pass through validate/apply and the same revision and receipt rules. Applying a file does not directly edit engine state or implicitly delete omitted schedules. A definition import creates scheduling intent, not a copy of delivery history. Natural-language parsing is outside the core.
+
+### Change only the binding
+
+A `rebind` in a definitions batch requires the expected control revision and an exact action revision. It can also replace the destination. An unchanged binding and destination preserve both revisions. A change preserves schedule ID, metadata, state, payload, policies, bounds, resolved time rule and `effectiveAt`. Keep the completed evaluation position, including the branch of a repeated local time, and exhaustion. Preview and apply MUST resume from that position. The new generation owns every unevaluated selection, including overdue ones under the original recovery policies. A finished one-time schedule stays finished even after a clock rollback.
+
+Refuse a switch during partial evaluation, with any buffered or unresolved work, or with any active attempt for the schedule, including attempts on terminal deliveries. Recheck these conditions and progress inside apply, since engine progress need not change the control revision. A conflict identifies the schedule and prevents the whole batch from committing.
+
+A changed generation also ends manual retry for retained failures. Count all current-generation failures still within maximum lateness even when they would require resume, more budget or explicit duplicate-risk acceptance. Preview these separately from expired failures. Require an exact reviewed set of delivery IDs and revisions for the retry rights being relinquished. Reject missing, extra or changed pairs. Include the decision in the request fingerprint and receipt. Never retarget, resend or discard recorded work or its evidence during rebind.
 
 ## 5. Time rules and clocks
 
@@ -122,7 +132,7 @@ Schedule control state is `enabled`, `paused`, or `canceled`. `exhausted` is a s
 | `waiting` | Yes | Yes when oldest | Eligible for admission after gates pass |
 | `inFlight` | Yes | Yes | Await matching result, deadline, or ownership recovery |
 | `retrying` | Yes | Yes | Await retry time and gates |
-| `blocked` | Yes | Yes | Retain invalid configuration or unavailable required capability, repair and explicitly retry |
+| `blocked` | Yes | Yes | Retain a repairable configuration fault until repair and explicit retry |
 | `held` | Yes | Yes | Retain uncertain effect whose replay policy does not authorize repetition |
 | `accepted` | No | No | Terminal acceptance at the configured boundary |
 | `expired` | No | No | Terminal lateness, no further retries |
@@ -133,9 +143,15 @@ An unattempted `bufferLatest` buffer also occupies unresolved capacity but does 
 
 While paused, time budgets continue to elapse but delivery expiry transitions may be deferred. On resume/reconciliation, first apply cancellation and maximum lateness, then exhausted retry budget, then replay safety, then admission. An in-flight result completing after an expiry boundary is retained as evidence but must not convert expired/canceled work into accepted. A newly observed successful result before terminalization follows the same deadline precedence.
 
-Known no-effect retryable failure becomes `retrying`. Invalid configuration becomes `blocked`. Permanent rejection becomes `failed`. An exhausted configured budget becomes `failed`. An ambiguous effect becomes `held` or `retrying` according to policy. Every attempt retains its outcome, whether its external effect is known, and any receipt. A later known no-effect failure does not clear uncertainty from an earlier attempt.
+Only explicit refusal before submission for capacity or an absent required target qualifies as `busy` with effect `none`. Count that attempt normally. A `temporaryFailure` may have effect `none` or `possible`. A known no-effect transient failure or busy refusal normally becomes `retrying`. Invalid configuration becomes `blocked`. Permanent rejection becomes `failed`. An exhausted configured budget becomes `failed`. An ambiguous effect becomes `held` or `retrying` according to policy. Every attempt retains its outcome, whether its external effect is known, and any receipt. A later known no-effect failure does not clear uncertainty from an earlier attempt.
 
 Manual retry is allowed for retained failed, blocked, or held deliveries in the current uncanceled definition generation. It uses the same frozen delivery ID and appends a new queue position behind already queued work. It does not promise original chronological ordering. It requests one eligible attempt with `nextAttemptAt` set to the mutation cutoff, overriding prior backoff but not pause, expiry, binding, or concurrency. This deliberate attempt can proceed under `uncertainRetry: hold` once safety or explicit duplicate-risk authorization permits it. A new uncertain result then follows the configured policy, and `hold` still prohibits automatic repetition. Explicit budget extensions are allowed as specified by the interface. They do not reset the original timing origin or receiver deduplication horizon. Repeating an unsafe effect requires explicit acceptance of that risk, not an inference from a larger budget.
+
+### Readiness
+
+The receiver can request one early admission for the latest settled `busy` attempt before its normal retry time. Commit the grant with a mutation receipt. Revalidate the delivery, generation, pinned binding, attempt and refusal. A matching unsettled attempt returns a retryable conflict without consuming the request ID. Reject duplicate, superseded, stale and late signals. Replaying an identical committed request returns its original response.
+
+Waive only that backoff. Keep the fallback time while waiting and consume the grant on admission. Queue order, overlap, pause, capacity, pacing, expiry, budgets, cumulative uncertainty, holds and replay safety still apply. A notification for a recipient or another delivery cannot authorize any other retry. Live discovery can miss a state change behind a cursor. Fallback must work without any signal.
 
 ## 8. Retry safety and action contract
 
@@ -151,9 +167,15 @@ The engine trusts the declared contract. It does not prove arbitrary scripts cor
 
 For finite deduplication, conservatively measure its horizon from the first admitted attempt, even if that attempt later proves to have had no effect. This fixed origin keeps the declared safety deadline stable. Once the horizon no longer covers a proposed invocation, the engine cannot call replay safe. Manual retry and budget extensions do not renew that horizon. An explicit unsafe replay can proceed only with that meaning recorded. Stable IDs alone do not create exactly-once external effects.
 
-Each schedule pins an action revision at creation/update. Changing a named action creates a revision for future binding. It does not retarget existing schedules or buffered work. Explicit schedule replacement binds a new revision. Operational credential rotation may preserve a revision only if destination and acceptance/replay semantics remain identical. Pinning configuration does not freeze bytes of an executable on disk or a remote service implementation.
+Each schedule pins an action revision at creation, replacement or explicit rebind. Changing a named action creates a revision for future binding. It does not retarget existing schedules or buffered work. Explicit schedule replacement binds a new revision. Operational credential rotation may preserve a revision only if destination and acceptance/replay semantics remain identical. Pinning configuration does not freeze bytes of an executable on disk or a remote service implementation.
 
 Command actions invoke a literal executable, argument array, and explicit working directory with a JSON envelope on stdin and bounded output. There is no implicit shell. Deliberately configuring a shell is permitted. Exit-result mode accepts successful command completion regardless of ordinary stdout. Structured-result mode interprets the explicit receipt protocol and is required for stronger acceptance boundaries. Do not guess the mode by inspecting printed text. Nonzero exit cannot establish accepted delivery and alone does not prove no effect. Spawn failures known to precede execution can establish no effect. Timeout, crash, malformed required receipt, and lost settlement after invocation are ordinarily uncertain.
+
+The `endpointAccepted` boundary acknowledges intake. At `durablePublication`, a publisher commits the event and supports recovery through its declared retention period. At `durableInput`, a receiver commits attributable input and assumes responsibility for the supported activation behavior. These three boundaries require a matching receipt. An accepted delivery ends automatic scheduling attempts. Agent Inbox may submit further notices while a message remains unread. Reuse of its registration terms does not give these products identical completion rules.
+
+Before admission, skip work that requires a missing handler or credential provider on this owner. Report the affected pins at acquisition and on change. Preserve budgets, holds and expiry. A capable successor can proceed without repair. A configured but defective executable or invalid credential requires durable `blocked` state. Keep healthy work moving beyond entire pages of missing bindings.
+
+Handlers receive the remaining time and an abort signal. HTTP includes credential resolution, connection and acknowledgment in the same attempt budget. A result after either deadline cannot establish timely acceptance. A thrown handler, malformed acknowledgment or missing response after possible submission is `uncertain` with effect `possible`. Only engine checks may establish `canceledBeforeInvocation`. Bound outstanding calls even if they ignore abort, reclaim scheduling capacity at deadline and preserve valid late evidence without allowing an older result to settle a newer attempt. A receiver can still be running during a subsequent invocation.
 
 Agent integrations explicitly bind an exact session, logical agent, or fresh-run launcher. A closed target may remain pending or be launched only according to that binding. Never silently substitute a different session because a path or terminal was reused. An agent-wake adapter must request turn activation as well as queue input. Its busy-session queue and restart guarantees must be documented. The core controls overlap through action acceptance, not through unknown downstream task lifetime.
 

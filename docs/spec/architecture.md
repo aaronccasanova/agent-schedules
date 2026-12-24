@@ -13,13 +13,14 @@ Use a pnpm workspace with independently testable components:
 | `packages/core` | Domain types, validation, recurrence, management operations, reconciliation, dispatch, and adapter contracts |
 | `packages/storage-sqlite` | SQLite schema, transactions, indexes, targeted queries, and ownership enforcement |
 | `packages/adapter-command` | Literal executable invocation, stdin envelope, bounded output, deadlines, and result interpretation |
+| `packages/adapter-http` | One authenticated or anonymous POST per invocation, TLS, transport limits and response framing |
 | `packages/cli` | Complete management and inspection commands, authored-definition application, and the foreground runner |
 | `scripts` | Local installation, verification, and snapshot management |
 | `docs/spec` | Behavior, interface, architecture, and acceptance contracts |
 
 These are responsibility boundaries, not a requirement to publish packages. Keep the CLI thin: library callers and command users MUST reach the same core validation and state transitions. Agent-facing schemas MUST describe the same public capabilities. A management client does not need to become the engine.
 
-Initial conformance requires the core, SQLite driver, command adapter, foreground runner, CLI, schemas, and local source installation. Concrete HTTP and MCP Events adapters are follow-on implementations. Their absence must be explicit in capability discovery. Do not claim reliable agent wake-up until an actual integration demonstrates idle activation and recovery.
+Required surfaces include the core, SQLite driver, command and HTTP adapters, named host handlers, foreground runner, CLI, schemas, and self-contained local installation. The optional Events trial and SDK stay outside the runtime and snapshots. Do not claim reliable agent wake-up until an actual integration demonstrates idle activation and recovery.
 
 An instance is one durable scheduling scope. Many clients can manage it, while one engine owns admission at a time. Source installation, instance data, engine process, client connections, agent sessions, and event subscriptions have independent lifetimes. Instance data MUST live outside the replaceable installation snapshot.
 
@@ -52,6 +53,12 @@ The driver MUST provide isolation sufficient for the following atomic boundaries
 
 SQLite is the first driver. Use indexed due-time and eligibility queries, short write transactions, bounded busy handling, and documented journal/durability settings. A transaction receipt must mean the configured storage durability boundary was reached. Exact-schedule delivery and attempt history queries must apply the schedule scope before their candidate limit and use an index that also supplies creation-position ordering. The initial upper-position lookup uses that same scope. Increasing unrelated history must not require scanning it inside one call or across additional pages. Other filters retain their bounded candidate semantics. Another driver conforms only after passing the same crash and concurrency scenarios. Append-only storage alone does not establish conformance.
 
+### Live work and adoption
+
+SQLite uses partial ordered indexes for active attempts, unresolved deliveries, and the waiting/retrying queue. For discovery restricted to unresolved states, merge ordered ranges by creation position for the requested states and optional schedule. Use that same scope for the initial upper bound. Serialized admission can read just the head of a schedule's live queue. Keep terminal history off idle recovery paths.
+
+The `agent-schedules/sqlite-5` format fences these changes. Reject incompatible stores before writable configuration. [Explicit adoption](../adoption.md) takes a stopped sqlite-4 source and an unused destination, backs up committed state, converts historical attempt outcome names and installs indexes on the copy. Preserve identity, pins, progress, outstanding work, evidence, cursors and exact request receipts. Verify the copy before publishing its manifest. Neither installation nor adoption rebinds a schedule.
+
 ## Ownership and recovery
 
 The lease serializes engine admission, not all client activity. Management operations remain available through transactional revision checks. Lease acquisition, takeover, and renewal are storage-authoritative. A local monotonic timer helps schedule renewal but cannot grant ownership. Read-only status must distinguish a configured schedule from a live owner making progress.
@@ -61,6 +68,8 @@ Every engine mutation carries the owner epoch. An engine that loses or cannot co
 When a transaction rejects an ownership check, preserve the compared lease fields and check time in that transaction's error. A later read may observe release or a new epoch. Report the first failure through engine completion, including failures during asynchronous invocation checks and settlement. Keep conditional release and recovery unchanged.
 
 Immediately before invocation, recheck ownership, attempt identity, current schedule state, cancellation, and expiry. Abort invocation when this check fails. The check cannot be atomic with an external effect: cancellation or takeover can still race after it succeeds. Adapter contracts and diagnostics must preserve that limitation.
+
+The foreground loop latches notifications across read-to-wait races. Wait until the earliest relevant deadline or one second, whichever comes first. The SQLite driver touches an optional empty change file after management commit. File notifications, local settlement and stop interrupt the wait. Reconcile on a missed hint or after host sleep. Durable state authorizes work. Neither a file event nor a wall-clock estimate grants a busy retry. Yield between pages and sleep after a full scan of ineligible work. See [idle measurements](../idle.md).
 
 Commit the reconciliation timestamp and its writer's epoch with the evaluation or calendar refresh cursor. Preserve the timestamp and report unknown attribution if an intervening writer did not track epochs.
 
@@ -78,11 +87,15 @@ This distinction follows the [Node-bundled libuv Linux clock selection](https://
 
 An adapter declares supported acceptance boundaries, targeting behavior, execution limits, and receipt interpretation. Validate the requested profile before accepting a schedule. Unsupported settings or guarantees fail explicitly.
 
-Schedule creation or definition replacement atomically pins the action revision, destination identity, target-resolution behavior, acceptance boundary, and replay safety. Materialization carries that binding into each delivery. Freeze the remaining delivery envelope before the first attempt. Retry preserves its meaning and delivery ID while assigning a new attempt ID. Named-action edits do not redirect existing schedules or buffered work. Credential rotation may preserve a binding only when destination, acceptance, and replay semantics remain unchanged.
+Schedule creation, rebind or definition replacement atomically pins the action revision, destination identity, target-resolution behavior, acceptance boundary, and replay safety. Materialization carries that binding into each delivery. Freeze the remaining delivery envelope before the first attempt. Retry preserves its meaning and delivery ID while assigning a new attempt ID. Named-action edits do not redirect existing schedules or buffered work. Credential rotation may preserve a binding only when destination, acceptance, and replay semantics remain unchanged.
 
 The command adapter invokes a literal executable and argument array, supplies the interface envelope on stdin, and uses an explicit working directory, deadline, and output bounds. It performs no implicit shell interpolation. Exit zero establishes only completion of the command's documented operation. Stronger durable handoff requires a structured receipt from a receiver that actually provides it. Timeout or connection loss after invocation generally leaves an uncertain effect.
 
-The future HTTP adapter must apply the same distinctions. A successful response may establish endpoint acceptance, but HTTP alone does not establish durable input storage or agent activation. Retries need stable delivery identity and a documented receiver deduplication contract. Do not hide target replacement, agent launch, or broader execution authority inside a retry.
+The engine snapshots host registrations per run or step and checks pinned revisions, including older revisions with work. Acquisition captures capability diagnostics in the lease transaction. Refresh them conditionally under the same ownership fence when relevant requirements change. Check capability again before admission. A handler name cannot shadow command or HTTP execution.
+
+Perform receiver I/O outside transactions. Use one UTC and elapsed-time budget per attempt. Signal cancellation at timeout and release the logical slot even if host code ignores the signal. Cap outstanding host calls, keep unsettled functions observable and discard stale ownership writes. A late receipt may supplement evidence without changing a newer receipt or resurrecting terminal work. Recheck both clocks on contested settlement. A synchronous host stall can delay the loop and lose its lease.
+
+The HTTP adapter rechecks invocation authority after connection and credential lookup, before transmitting the request. It follows no redirects and never retries internally. A successful response may establish endpoint acceptance, but HTTP alone does not establish durable input storage or agent activation. Retries need stable delivery identity and a documented receiver deduplication contract. Do not hide target replacement, agent launch, or broader execution authority inside a retry.
 
 ## MCP Events integration profile
 
@@ -108,7 +121,7 @@ Bootstrap and gap reconciliation must query retained publication records, includ
 
 The [SEP's runtime boundary](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#delivering-events-to-the-model) leaves context insertion, queueing, and turn activation to the harness. Native support must own subscription-to-session binding, cursor persistence, deduplication, and activation policy. A stronger durable-harness-input profile requires evidence of the receiver's durable queue and handoff behavior. A webhook endpoint can supply that profile only if its implementation does so. Starting a stopped harness requires a launcher outside Events.
 
-Before adapter implementation, fix the supported external protocol revision, event descriptors, filtering, cursor representation, retention, bootstrap, and gap behavior. This is an external compatibility declaration, not a product semantic-versioning promise. HTTP/MCP profile tests supplement initial conformance when those adapters are implemented.
+The optional stdio check uses MCP client and server SDK 2.6.0 and protocol `2026-07-28`. It exercises durable publication recovery with synthetic consumers. Before production integration, fix the supported external protocol revision, event descriptors, filtering, cursor representation, retention, bootstrap, and gap behavior. This is an external compatibility declaration, not a product semantic-versioning promise. Successful publication recovery alone makes no claim about harness activation.
 
 ## Runtime and local distribution
 
