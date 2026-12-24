@@ -96,7 +96,7 @@ test.test("nonzero exits never establish acceptance even with a valid receipt", 
 
 test.test("valid nonaccepted receipts classify both zero and nonzero exits", async () => {
   for (const exitCode of [0, 3]) {
-    for (const outcome of ["retryableFailure", "blocked", "permanentRejection", "uncertain"]) {
+    for (const outcome of ["temporaryFailure", "busy", "blocked", "permanentRejection", "uncertain"]) {
       const effect = outcome === "uncertain" ? "possible" : "none";
       const commandResult = await executeCommand(buildCommandConfig(`${readEnvelopeSource}
         console.log(JSON.stringify({format:"agent-schedules/action-result",deliveryId:envelope.deliveryId,outcome:${JSON.stringify(outcome)},effect:${JSON.stringify(effect)},code:"RECEIVER_STATUS",message:"receiver unavailable"}));
@@ -108,6 +108,40 @@ test.test("valid nonaccepted receipts classify both zero and nonzero exits", asy
       assert.equal(commandResult.code, "RECEIVER_STATUS");
     }
   }
+});
+
+test.test("receipt mode rejects the former failure spelling and contradictory busy evidence", async () => {
+  for (const [outcome, effect] of [["retryableFailure", "none"], ["busy", "possible"], ["canceledBeforeInvocation", "none"]]) {
+    const source = `${readEnvelopeSource}
+      console.log(JSON.stringify({format:"agent-schedules/action-result",deliveryId:envelope.deliveryId,outcome:"${outcome}",effect:"${effect}"}));
+    `;
+    const receiptResult = await executeCommand(buildCommandConfig(source, {resultMode: "receipt"}), buildEnvelope());
+
+    assert.equal(receiptResult.outcome, "uncertain");
+    assert.equal(receiptResult.effect, "possible");
+
+    const exitResult = await executeCommand(buildCommandConfig(source), buildEnvelope());
+
+    assert.equal(exitResult.outcome, "accepted");
+  }
+});
+
+test.test("temporary failure can carry a possible effect", async () => {
+  const source = `${readEnvelopeSource}
+    console.log(JSON.stringify({format:"agent-schedules/action-result",deliveryId:envelope.deliveryId,outcome:"temporaryFailure",effect:"possible"}));
+  `;
+  const commandResult = await executeCommand(buildCommandConfig(source, {resultMode: "receipt"}), buildEnvelope());
+
+  assert.equal(commandResult.outcome, "temporaryFailure");
+  assert.equal(commandResult.effect, "possible");
+});
+
+test.test("a failed final invocation check prevents command spawn", async () => {
+  const commandResult = await executeCommand(buildCommandConfig("process.exit(41);"), buildEnvelope(), {checkInvocation: async () => false});
+
+  assert.equal(commandResult.outcome, "canceledBeforeInvocation");
+  assert.equal(commandResult.effect, "none");
+  assert.equal(commandResult.startedAt, null);
 });
 
 test.test("empty, malformed, mismatched, and truncated receipt output remain uncertain", async () => {

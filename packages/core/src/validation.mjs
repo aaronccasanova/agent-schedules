@@ -1,6 +1,8 @@
 import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 
+import {parseHttpEndpoint} from '../../adapter-http/src/endpoint.mjs';
+
 import {resolveTimeRule} from './recurrence.mjs';
 import {defaultPolicies, defaultsSettings, getSchemaRegistry, limits, operationSchemas, resourceSchemas} from './schema.mjs';
 
@@ -42,7 +44,7 @@ export function validateInput(operation, input) {
     if (new Set(scheduleIds).size !== scheduleIds.length) throw createValidationError('INVALID_INPUT', 'Definition entries must have unique schedule IDs.');
   }
 
-  if ((operation === 'createAction' || operation === 'updateAction') && normalizedInput.config.resultMode === undefined) {
+  if ((operation === 'createAction' || operation === 'updateAction') && normalizedInput.config.kind === 'command' && normalizedInput.config.resultMode === undefined) {
     normalizedInput.config.resultMode = normalizedInput.config.acceptanceBoundary === 'commandCompleted' ? 'exit' : 'receipt';
   }
 
@@ -172,7 +174,9 @@ export function normalizeDefinition(input, options) {
 }
 
 export function normalizeActionConfig(input) {
-  const actionConfig = validateResource('CommandActionConfig', input, {normalize: true});
+  const actionConfig = validateResource('ActionConfig', input, {normalize: true});
+
+  if (actionConfig.kind !== 'command') return actionConfig;
 
   actionConfig.resultMode ??= actionConfig.acceptanceBoundary === 'commandCompleted' ? 'exit' : 'receipt';
 
@@ -338,6 +342,14 @@ function validateSchemaValue(schema, value, normalize) {
     if (schema.maxItems !== undefined && items.length > schema.maxItems) throw createValidationError('LIMIT_EXCEEDED', 'Array contains too many items.');
 
     value = items;
+  }
+
+  if (schema['x-httpEndpoint']) {
+    try {
+      parseHttpEndpoint(value);
+    } catch {
+      throw createValidationError('INVALID_INPUT', 'Invalid HTTP destination or loopback permission.');
+    }
   }
 
   if (schema.type === 'object' || schema.properties) {

@@ -36,6 +36,9 @@ export const limits = Object.freeze({
   resultBytes: 1_048_576,
   commandEnvelopeBytes: 131_072,
   commandOutputBytes: 8_192,
+  deliveryEnvelopeBytes: 131_072,
+  actionResultBytes: 8_192,
+  httpAcknowledgmentBytes: 8_192,
   pathBytes: 4_096,
   diagnosticBytes: 2_048,
   errorMessageBytes: 1_024,
@@ -45,6 +48,8 @@ export const limits = Object.freeze({
 const deliveryStates = ['waiting', 'inFlight', 'retrying', 'blocked', 'held', 'accepted', 'expired', 'failed', 'canceled'];
 const scheduleStates = ['enabled', 'paused', 'canceled'];
 const acceptanceBoundaries = ['commandCompleted', 'endpointAccepted', 'durablePublication', 'durableInput'];
+const receiverBoundaries = acceptanceBoundaries.filter((boundary) => boundary !== 'commandCompleted');
+const actionOutcomes = ['accepted', 'temporaryFailure', 'busy', 'blocked', 'permanentRejection', 'uncertain'];
 const errorCodes = ['INVALID_INPUT', 'LIMIT_EXCEEDED', 'INSTANCE_REQUIRED', 'INSTANCE_NOT_FOUND', 'INSTANCE_MISMATCH', 'FORMAT_UNSUPPORTED', 'STORAGE_UNSUPPORTED', 'CAPABILITY_UNSUPPORTED', 'NOT_FOUND', 'ALREADY_EXISTS', 'SCHEDULE_CANCELED', 'REVISION_CONFLICT', 'REQUEST_CONFLICT', 'REQUEST_RETIRED', 'HISTORY_RETIRED', 'CURSOR_INVALID', 'ACTION_BLOCKED', 'DELIVERY_STATE_CONFLICT', 'DELIVERY_EXPIRED', 'RETRY_BUDGET_EXHAUSTED', 'UNSAFE_RETRY', 'CAPACITY_EXCEEDED', 'STORAGE_UNAVAILABLE', 'ENGINE_BUSY', 'DEADLINE_EXCEEDED', 'INTERNAL_ERROR'];
 const inspectionReasons = ['ready', 'paused', 'canceled', 'exhausted', 'waitingForTime', 'engineUnavailable', 'instanceCapacity', 'scheduleCapacity', 'overlap', 'retryBackoff', 'configurationBlocked', 'uncertainHeld', 'expired', 'acceptedAtBoundary'];
 const integerSchema = {type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER};
@@ -134,6 +139,26 @@ const commandActionProperties = {
   targetResolution: {enum: ['exact', 'logical', 'freshRun', 'none'], default: 'exact'},
 };
 const commandActionSchema = {...createObjectSchema(commandActionProperties, ['kind', 'executableFilePath', 'arguments', 'workingDirPath', 'acceptanceBoundary', 'replaySafety']), 'x-maxJsonBytes': limits.definitionBytes};
+const receiverProperties = {
+  acceptanceBoundary: {enum: receiverBoundaries},
+  replaySafety: replaySafetySchema,
+  targetResolution: commandActionProperties.targetResolution,
+};
+const handlerActionSchema = createObjectSchema({
+  ...receiverProperties,
+  kind: {const: 'handler'},
+  name: createReferenceSchema('ID'),
+}, ['kind', 'name', 'acceptanceBoundary', 'replaySafety']);
+const httpActionSchema = {
+  ...createObjectSchema({
+    ...receiverProperties,
+    kind: {const: 'http'},
+    url: {...createStringSchema(2_048), format: 'agent-schedules-http-url'},
+    credentialRef: createReferenceSchema('ID'),
+    allowInsecureLoopback: {...booleanSchema, default: false},
+  }, ['kind', 'url', 'acceptanceBoundary', 'replaySafety']),
+  'x-httpEndpoint': true,
+};
 const nominalSourceSchema = {oneOf: [
   createObjectSchema({kind: {const: 'at'}}),
   createObjectSchema({kind: {const: 'interval'}, ordinal: createReferenceSchema('Decimal')}),
@@ -164,10 +189,31 @@ const deliverySummaryProperties = {
   uncertainEffect: booleanSchema, blockReason: createNullableSchema(createStringSchema(2_048)), lastAttemptId: nullableIdSchema,
 };
 const occurrenceCoverageSchema = createObjectSchema({firstOccurrenceId: createReferenceSchema('ID'), lastOccurrenceId: createReferenceSchema('ID'), representedCount: createReferenceSchema('Decimal'), coalescedCount: createReferenceSchema('Decimal')});
-const receiptSchema = createObjectSchema({deliveryId: createReferenceSchema('ID'), acceptanceBoundary: {enum: acceptanceBoundaries}, receiverId: createStringSchema(1_024), receiptId: createStringSchema(1_024), acceptedAt: createReferenceSchema('Instant')});
+const receiptSchema = createObjectSchema({deliveryId: createReferenceSchema('ID'), acceptanceBoundary: {enum: acceptanceBoundaries}, receiverId: {...createStringSchema(1_024), minLength: 1}, receiptId: {...createStringSchema(1_024), minLength: 1}, acceptedAt: createReferenceSchema('Instant')});
+const envelopeProperties = {
+  instanceId: createReferenceSchema('ID'),
+  scheduleId: createReferenceSchema('ID'),
+  definitionGeneration: createReferenceSchema('Decimal'),
+  deliveryId: createReferenceSchema('ID'),
+  attemptId: createReferenceSchema('ID'),
+  attemptNumber: createReferenceSchema('Decimal'),
+  actionId: createReferenceSchema('ID'),
+  actionRevision: createReferenceSchema('Decimal'),
+  scheduledAt: createReferenceSchema('Instant'),
+  firstScheduledAt: createReferenceSchema('Instant'),
+  lastScheduledAt: createReferenceSchema('Instant'),
+  representedCount: createReferenceSchema('Decimal'),
+  occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'),
+  destination: destinationSchema,
+  payload: payloadSchema,
+  firstAttemptAt: createReferenceSchema('Instant'),
+  expiresAt: nullableInstantSchema,
+  replaySafetyDeadlineAt: nullableInstantSchema,
+  attemptDeadlineAt: createReferenceSchema('Instant'),
+};
 const attemptSchema = createObjectSchema({
   attemptId: createReferenceSchema('ID'), position: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), ownerEpoch: createReferenceSchema('Decimal'), admittedAt: createReferenceSchema('Instant'), startedAt: nullableInstantSchema, deadlineAt: createReferenceSchema('Instant'), settledAt: nullableInstantSchema,
-  outcome: createNullableSchema({enum: ['accepted', 'temporaryFailure', 'blocked', 'permanentRejection', 'uncertain', 'busy', 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
+  outcome: createNullableSchema({enum: [...actionOutcomes, 'canceledBeforeInvocation']}), effect: {enum: ['none', 'possible', 'accepted']}, code: createNullableSchema(createStringSchema(1_024)), diagnostic: createNullableSchema(createStringSchema(limits.diagnosticBytes)), diagnosticTruncated: booleanSchema, receipt: createNullableSchema(createReferenceSchema('AcceptanceReceipt')), staleResult: booleanSchema,
 });
 const engineStatusSchema = createObjectSchema({
   status: {enum: ['running', 'stopped', 'leaseExpired']}, ownerId: nullableIdSchema, ownerEpoch: createReferenceSchema('Decimal'),
@@ -202,7 +248,10 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   ScheduleDefinitionInput: {...createObjectSchema(definitionProperties, ['time', 'action', 'destination', 'payload']), 'x-maxJsonBytes': limits.definitionBytes},
   ScheduleDefinition: createObjectSchema({...definitionProperties, time: createReferenceSchema('TimeRule'), action: createObjectSchema(definitionProperties.action.properties), policies: createReferenceSchema('Policies')}),
   ReplaySafety: replaySafetySchema,
+  ActionConfig: {oneOf: ['CommandActionConfig', 'HandlerActionConfig', 'HttpActionConfig'].map(createReferenceSchema)},
   CommandActionConfig: commandActionSchema,
+  HandlerActionConfig: handlerActionSchema,
+  HttpActionConfig: httpActionSchema,
   NominalSource: nominalSourceSchema,
   NominalSelection: createObjectSchema({occurrenceId: createReferenceSchema('ID'), scheduledAt: createReferenceSchema('Instant'), source: createReferenceSchema('NominalSource')}),
   PreviewOccurrence: createObjectSchema({scheduledAt: createReferenceSchema('Instant'), source: createReferenceSchema('NominalSource'), localOffset: createNullableSchema(createStringSchema(32))}),
@@ -212,7 +261,7 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   AcceptanceReceipt: receiptSchema,
   Instance: createObjectSchema({instanceId: createReferenceSchema('ID'), storageFormat: createStringSchema(128), storageDriver: {const: 'sqlite'}, createdAt: createReferenceSchema('Instant'), controlRevision: createReferenceSchema('Decimal'), settings: createReferenceSchema('Settings'), historyId: createReferenceSchema('ID')}),
   ActionSummary: createObjectSchema(actionSummaryProperties),
-  Action: createObjectSchema({...actionSummaryProperties, config: createReferenceSchema('CommandActionConfig'), credentialsRedacted: {const: true}}),
+  Action: createObjectSchema({...actionSummaryProperties, config: createReferenceSchema('ActionConfig'), credentialsRedacted: {const: true}}),
   ActionBinding: scheduleSummaryProperties.action,
   ScheduleSummary: createObjectSchema(scheduleSummaryProperties),
   Schedule: createObjectSchema({...scheduleSummaryProperties, definition: createReferenceSchema('ScheduleDefinition'), evaluation: createReferenceSchema('Evaluation'), deliveryCounts: createReferenceSchema('DeliveryCounts')}),
@@ -235,8 +284,20 @@ export const resourceSchemas = Object.fromEntries(Object.entries({
   MutationResult: {oneOf: ['createInstance', 'updateInstanceSettings', 'createAction', 'updateAction', 'createSchedule', 'updateSchedule', 'updateScheduleMetadata', 'pauseSchedule', 'resumeSchedule', 'cancelSchedule', 'retryDelivery', 'signalDeliveryReady', 'applyDefinitions', 'pruneHistory'].map((operation) => createReferenceSchema(`${operation}:result`))},
   Preview: createObjectSchema({asOf: createReferenceSchema('Instant'), resolvedDefinition: createReferenceSchema('ScheduleDefinition'), action: createReferenceSchema('ActionBinding'), occurrences: {type: 'array', maxItems: 100, items: createReferenceSchema('PreviewOccurrence')}, exhausted: booleanSchema, limits: createReferenceSchema('Settings')}),
   Error: createObjectSchema({code: {enum: errorCodes}, message: createStringSchema(limits.errorMessageBytes), retryable: booleanSchema, outcome: {enum: ['noEffect', 'unknown']}, details: {...jsonSchema, 'x-maxJsonBytes': limits.errorDetailsBytes}}),
-  CommandEnvelope: {...createObjectSchema({format: {const: 'agent-schedules/command'}, instanceId: createReferenceSchema('ID'), scheduleId: createReferenceSchema('ID'), definitionGeneration: createReferenceSchema('Decimal'), deliveryId: createReferenceSchema('ID'), attemptId: createReferenceSchema('ID'), attemptNumber: createReferenceSchema('Decimal'), actionId: createReferenceSchema('ID'), actionRevision: createReferenceSchema('Decimal'), scheduledAt: createReferenceSchema('Instant'), firstScheduledAt: createReferenceSchema('Instant'), lastScheduledAt: createReferenceSchema('Instant'), representedCount: createReferenceSchema('Decimal'), occurrenceCoverage: createReferenceSchema('OccurrenceCoverage'), destination: destinationSchema, payload: payloadSchema, acceptanceBoundary: {enum: acceptanceBoundaries}, firstAttemptAt: createReferenceSchema('Instant'), expiresAt: nullableInstantSchema, replaySafetyDeadlineAt: nullableInstantSchema, attemptDeadlineAt: createReferenceSchema('Instant')}), 'x-maxJsonBytes': limits.commandEnvelopeBytes},
-  ActionResult: {...createObjectSchema({format: {const: 'agent-schedules/action-result'}, deliveryId: createReferenceSchema('ID'), outcome: {enum: ['accepted', 'retryableFailure', 'blocked', 'permanentRejection', 'uncertain']}, effect: {enum: ['none', 'possible', 'accepted']}, code: createStringSchema(1_024), message: createStringSchema(limits.diagnosticBytes), receipt: createReferenceSchema('AcceptanceReceipt')}, ['format', 'deliveryId', 'outcome', 'effect']), oneOf: [{properties: {outcome: {const: 'accepted'}, effect: {const: 'accepted'}}}, {properties: {outcome: {const: 'uncertain'}, effect: {const: 'possible'}}}, {properties: {outcome: {enum: ['retryableFailure', 'blocked', 'permanentRejection']}, effect: {enum: ['none', 'possible']}}}], 'x-maxJsonBytes': limits.commandOutputBytes},
+  CommandEnvelope: {
+    ...createObjectSchema({...envelopeProperties, format: {const: 'agent-schedules/command'}, acceptanceBoundary: {enum: acceptanceBoundaries}}),
+    'x-maxJsonBytes': limits.commandEnvelopeBytes,
+  },
+  DeliveryEnvelope: {
+    ...createObjectSchema({...envelopeProperties, format: {const: 'agent-schedules/delivery'}, acceptanceBoundary: {enum: receiverBoundaries}}),
+    'x-maxJsonBytes': limits.deliveryEnvelopeBytes,
+  },
+  ActionResult: createActionResultSchema(false),
+  ReceiverResult: createActionResultSchema(true),
+  HttpAcknowledgment: {
+    ...createObjectSchema({attemptId: createReferenceSchema('ID'), result: createReferenceSchema('ReceiverResult')}),
+    'x-maxJsonBytes': limits.httpAcknowledgmentBytes,
+  },
 }).map(([name, schema]) => [name, createSchemaDocument(name, schema)]));
 
 const operationInputSchemas = {
@@ -246,8 +307,8 @@ const operationInputSchemas = {
   createInstance: createObjectSchema({...requestProperties, instanceId: createReferenceSchema('ID'), manifestFilePath: absolutePathSchema, storage: createObjectSchema({driver: {const: 'sqlite'}, options: createObjectSchema({databaseFilePath: absolutePathSchema})}), settings: createReferenceSchema('PartialSettings')}, ['requestId', 'instanceId', 'manifestFilePath', 'storage']),
   getInstance: createObjectSchema({}),
   updateInstanceSettings: createObjectSchema({...requestProperties, expectedControlRevision: createReferenceSchema('Decimal'), settings: createReferenceSchema('PartialSettings')}),
-  createAction: createObjectSchema({...requestProperties, actionId: createReferenceSchema('ID'), config: createReferenceSchema('CommandActionConfig')}),
-  updateAction: createObjectSchema({...requestProperties, actionId: createReferenceSchema('ID'), expectedActionRevision: createReferenceSchema('Decimal'), config: createReferenceSchema('CommandActionConfig')}),
+  createAction: createObjectSchema({...requestProperties, actionId: createReferenceSchema('ID'), config: createReferenceSchema('ActionConfig')}),
+  updateAction: createObjectSchema({...requestProperties, actionId: createReferenceSchema('ID'), expectedActionRevision: createReferenceSchema('Decimal'), config: createReferenceSchema('ActionConfig')}),
   getAction: createObjectSchema({actionId: createReferenceSchema('ID'), actionRevision: createReferenceSchema('Decimal')}, ['actionId']),
   listActions: createObjectSchema(listProperties, []),
   createSchedule: createObjectSchema({...requestProperties, scheduleId: createReferenceSchema('ID'), definition: createReferenceSchema('ScheduleDefinitionInput'), metadata: {...createReferenceSchema('ScheduleMetadataInput'), default: {}}, state: {enum: ['enabled', 'paused'], default: 'enabled'}}, ['requestId', 'definition']),
@@ -326,6 +387,27 @@ export function getSchemaRegistry() {
 function createDeliverySchema(properties) {
   // Retained manual retry receipts can predate the first readiness grant.
   return createObjectSchema({...properties, readyAttemptId: nullableIdSchema}, Object.keys(properties));
+}
+
+function createActionResultSchema(requireAcceptanceReceipt) {
+  return {
+    ...createObjectSchema({
+      format: {const: 'agent-schedules/action-result'},
+      deliveryId: createReferenceSchema('ID'),
+      outcome: {enum: actionOutcomes},
+      effect: {enum: ['none', 'possible', 'accepted']},
+      code: createStringSchema(1_024),
+      message: createStringSchema(limits.diagnosticBytes),
+      receipt: createReferenceSchema('AcceptanceReceipt'),
+    }, ['format', 'deliveryId', 'outcome', 'effect']),
+    oneOf: [
+      {properties: {outcome: {const: 'accepted'}, effect: {const: 'accepted'}}, required: requireAcceptanceReceipt ? ['receipt'] : []},
+      {properties: {outcome: {const: 'busy'}, effect: {const: 'none'}, receipt: false}},
+      {properties: {outcome: {const: 'uncertain'}, effect: {const: 'possible'}}},
+      {properties: {outcome: {enum: ['temporaryFailure', 'blocked', 'permanentRejection']}, effect: {enum: ['none', 'possible']}}},
+    ],
+    'x-maxJsonBytes': limits.actionResultBytes,
+  };
 }
 
 function createObjectSchema(properties, required = Object.keys(properties)) {
