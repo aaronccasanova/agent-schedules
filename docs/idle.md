@@ -12,13 +12,13 @@ Run `node scripts/measure-idle.mjs` in an isolated checkout. For the baseline, c
 
 Each sample reports process CPU time divided by elapsed time as a percentage of one core. The three consecutive ten-second samples follow a two-second warmup. Setup and history creation occur before sampling. The comparison uses Node 26.15.0 and SQLite 3.54.1 on macOS arm64 (Apple M1 Max).
 
-| Retained deliveries and attempts, each | Before, `8fcf133` | After, `aedf538` |
-| ---: | --- | --- |
-| 0 | 5.946%, 6.053%, 5.593% | 0.088%, 0.056%, 0.706% |
-| 1,000 | 22.316%, 22.333%, 19.974% | 0.142%, 0.273%, 0.262% |
-| 5,000 | 26.299%, 27.066%, 26.960% | 0.393%, 0.376%, 0.265% |
+| Retained deliveries and attempts, each | Before, `8fcf133` | Integrated, `5316e71` | Final source, `ad919ac` |
+| ---: | --- | --- | --- |
+| 0 | 5.946%, 6.053%, 5.593% | 0.088%, 0.056%, 0.706% | 0.234%, 0.331%, 0.749% |
+| 1,000 | 22.316%, 22.333%, 19.974% | 0.142%, 0.273%, 0.262% | 0.293%, 0.222%, 0.210% |
+| 5,000 | 26.299%, 27.066%, 26.960% | 0.393%, 0.376%, 0.265% | 0.886%, 0.336%, 0.336% |
 
-The issue reported an M3 Pro. Both columns here use the same M1 Max. The median at 5,000 pairs fell from 26.960% to 0.376% of one core. This measures idle process cost. Current unresolved work, dispatch throughput, and host load can change the result. The command stub exercises scheduling without starting child processes during history creation.
+The issue reported an M3 Pro. All samples here use the same M1 Max. The median at 5,000 pairs fell from 26.960% to 0.336% of one core on the final source. The final run overlapped other local testing. This measures idle process cost. Current unresolved work, dispatch throughput, and host load can change the result. The command stub exercises scheduling without starting child processes during history creation.
 
 ## SQLite plans
 
@@ -36,6 +36,8 @@ The tests cover `retrying` alone and a set of `retrying`, `waiting`, and `blocke
 
 ## Latency and timing checks
 
-At `aedf538`, [the idle tests](../tests/engine-idle.test.mjs) measured a 2,001 ms first renewal with a 10,000 ms lease. Three independent child processes created due schedules. The delay from each recorded mutation cutoff to stub invocation was 9, 6, and 6 ms. Idle stop completed in 0.48 ms. Disabling the watcher and same-store notifications forced periodic pickup in 1,022 ms. These are local observations, with no real-time guarantee.
+At `5316e71`, [the idle tests](../tests/engine-idle.test.mjs) measured a 2,001 ms first renewal with a 10,000 ms lease. Three independent child processes created due schedules. The delay from each recorded mutation cutoff to stub invocation was 9, 6, and 6 ms. Idle stop completed in 0.48 ms. Disabling the watcher and same-store notifications forced periodic pickup in 1,022 ms. These are local observations, with no real-time guarantee.
+
+On `ad919ac`, renewal took 2,001 ms, the three pickup times were 33, 19 and 10 ms, stop took 0.98 ms and disabled notifications led to pickup in 1,011 ms. With 60 seconds of backoff configured, a child process edited schedule metadata. The owner woke and went back to sleep without retrying. A second process signaled the exact busy attempt. Dispatch followed in 23 ms with a fresh attempt ID.
 
 The tests also interrupt the final read before sleep, release a single occupied slot through settlement, drain full pages of paused deliveries, and exercise an unrelated wake during backoff. Controlled clocks check pacing, expiration, retry duration, and each attempt deadline with the other clock frozen. These checks do not simulate every filesystem or establish actual machine suspend behavior.

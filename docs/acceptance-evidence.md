@@ -1,8 +1,25 @@
 # Acceptance evidence
 
-This draft is **not accepted as conforming**. CLI and snapshot installation tests pass on the selected Node 26 runtime. Full AS conformance remains unverified. Component tests passing on Node 22 do not satisfy that requirement. HTTP/MCP Events, real harness activation, and actual platform suspension have no acceptance claim.
+This draft is **not accepted as conforming**. CLI and snapshot installation tests pass on the selected Node 26 runtime. Full AS conformance remains unverified. Component tests passing on Node 22 do not satisfy that requirement. Loopback HTTP and a pinned MCP Events trial exercise synthetic receivers. Real harness activation, production Events conformance and actual platform suspension remain unverified.
 
 The current implementation targets Node >=26.15.0 with native Temporal and built-in SQLite. No Temporal polyfill or API compatibility shim has been used. Experimental Node 24 results below are provisional evidence, not a supported-runtime substitute.
+
+## Issues #14 and #15 delivery and idle recovery
+
+On December 23, 2026, clean commit `ad919ac823eaf004e9f0899929f5f3048786e538` passed the build and **328 tests with zero failures or skips**. The host used macOS arm64, Apple M1 Max, Node 26.15.0, native Temporal, SQLite 3.54.1, time-zone data 2026e and `agent-schedules/sqlite-5`. The tests used disposable instances, synthetic input and loopback receivers. No model inference or live service was involved.
+
+```sh
+node scripts/build.mjs
+node --test packages/*/test/*.test.mjs tests/*.test.mjs
+node scripts/verify-adoption.mjs /absolute/clean/previous-checkout
+node scripts/verify-events.mjs /absolute/trusted/sdk-project
+```
+
+The last two checks ran separately. The [adoption check](../scripts/verify-adoption.mjs) used the clean source at `8fcf133f730eba204719f9d2ce2e99371907bc00` to create historical and pending work. It compared the copy with the stopped source, including exact mutation replay, historical attempt effects, old pins, progress, outstanding work and refusal by each incompatible engine. The original files stayed intact. This does not test a live cutover.
+
+The [Events trial](../scripts/verify-events.mjs) used already installed `@modelcontextprotocol/client` and `@modelcontextprotocol/server` 2.6.0, protocol `2026-07-28`, and a separate stdio server. It recovered an accepted publication missed before subscription, received live work, resumed with overlap after disconnect and deduplicated three distinct delivery IDs. Clearing old journal content produced an explicit unrecoverable gap. The trial uses a synthetic journal and subscriber. It does not ship an MCP dependency, guarantee a production subscription lifecycle, or establish client activation.
+
+[Idle measurements](idle.md) include the before and after samples, hardware, procedure and SQL plans. During the clean suite the first renewal took 2,001 ms. Cross-process due work reached the adapter in 33, 19 and 10 ms. A separate CLI readiness grant triggered a new attempt in 23 ms during a 60-second backoff. A metadata change woke the owner without granting an attempt. Idle stop took 0.98 ms. With change hints disabled, reconciliation found the work in 1,011 ms. These are observations on this host.
 
 ## Issue #12 engine startup and checkpoint attribution
 
@@ -187,18 +204,25 @@ The [acceptance specification](spec/acceptance.md) remains authoritative. `P22` 
 | AS-024 | Ownership/fencing | P22 lease and contention tests. [Issue #8](#issue-8-ownership-loss-verification) adds two live idle engines, rejected ownership observations, and overlapping dispatch checks. [Issue #12](#issue-12-engine-startup-and-checkpoint-attribution) covers takeover before startup output and conditional release. | Real effect and stale settlement during takeover, renewal under growing history/load. |
 | AS-025 | Saturation | P22 capacity rejection, retry capacity, paused-prefix dispatch, and durable calendar-refresh rotation through canceled history. Experimental Node 24 verifies materialization after queue wrap. Native A-only capacity case authored. | Healthy schedule B behind saturated A, backlog inspection, supported release/restart, and dispatch/per-schedule limits. |
 | AS-026 | Cleanup | P22 1,205-attempt chunk retirement, public HISTORY_RETIRED, newly eligible schedule continuation, tombstone schema, and indexed bounded candidates. | Full unresolved/active/campaign/dedup evidence matrix, cursor invariants, and native retired-occurrence query. |
-| AS-027 | Missed activation | P22 tombstone schema, pinned interior coverage, indexed historical queries, and retained/retired lookup despite a failing current rule. Native historical nominal query test authored. [Issue #12](#issue-12-engine-startup-and-checkpoint-attribution) verifies checkpoint attribution across idle ownership changes. | All unevaluated/capacity/skipped/expired/retrying/held/accepted explanations. Resolve the skipped-reason and replay-deadline field questions. |
-| AS-028 | Command protocol | P22 all 19 command cases pass with actual local subprocesses, literal inputs, receipt validation, bounded capture, credentials, deadlines, and descendant effects. | Rerun on Node 26 and supported platforms. Synthetic receipts establish no real receiver guarantee. |
+| AS-027 | Missed activation | P22 tombstone schema, pinned interior coverage, indexed historical queries, and retained/retired lookup despite a failing current rule. Native historical nominal query test authored. [Issue #12](#issue-12-engine-startup-and-checkpoint-attribution) verifies checkpoint attribution across idle ownership changes. | All unevaluated/capacity/skipped/expired/retrying/held/accepted explanations. Resolve the skipped-reason vocabulary. The delivery now exposes its replay deadline. |
+| AS-028 | Command protocol | P22 all 19 command cases pass with actual local subprocesses, literal inputs, receipt validation, bounded capture, credentials, deadlines, and descendant effects. | The Node 26 suite above also covers busy and invalid outcomes. Synthetic receipts establish no real receiver guarantee. |
 | AS-029 | Equivalent surfaces | P22 strict schemas and non-Temporal management. Node 26 CLI input modes, byte/UTF-8 guards, and installed snapshot provenance pass. Native authored batch and full schema cases authored. | Library/CLI/authored/thin-agent-tool equivalence for all required time rules, previews, and no-mutation rejection. |
-| AS-030 | Events adapter | Not implemented. Build advertises command only. | Optional follow-on. No Events conformance claim. |
+| AS-030 | Events adapter | Optional pinned SDK trial above. Accepted history, live overlap, reconnect and retention gap exercised. | Production lifecycle and expired subscriptions remain unverified. |
 | AS-031 | Idle-agent activation | No genuine harness exercised. | Attributable queued input, actual turn request/activation, periodic repeat, and cancellation in a real integration. |
 | AS-032 | Busy/closed targets | No genuine busy/closed/restarted harness exercised. | Real queue/coalescing/defer/durability, accepted-input recovery, exact binding, and explicit launcher capability. |
 | AS-033 | Fresh-run launch | No fresh-run integration advertised or exercised. | Required only for a claimed launcher: actual started run, lost receipt, dedup/repetition behavior, and separate completion evidence. |
 | AS-034 | Platform suspension | P22 injected clocks on macOS only. No host suspension performed. | Real macOS and Linux outstanding-attempt/cadence suspension, UTC/live clock records, and documented Linux rollback limitation. |
 | AS-035 | Bounded responses | P22 canonical byte limits, defaults expansion, bounded CLI reads. Native cursor filtering/upper-bound/cross-operation case authored. | Oversized valid mutation and atomic batch rejection receipts, byte-full page continuation, unfit item, cross-history, and actual restart. |
+| AS-036 | Mixed host | [Host tests](../tests/host.test.mjs) pass in foreground and step modes with all three actions. [CLI tests](../packages/cli/test/cli.test.mjs) verify the relocated snapshot, schemas and adoption entry point. | Real supervisors must decide how to handle a skipped binding. |
+| AS-037 | Evidence and deadlines | [HTTP](../packages/adapter-http/test/http.test.mjs), [commands](../packages/adapter-command/test/command.test.mjs), [handler validation](../packages/core/test/actions.test.mjs) and host tests pass, including clock stalls, abandonment limits, provider repair, lease loss and late evidence. | Loopback and local processes only. No independent receiver assurance. |
+| AS-038 | Readiness | [Readiness](../tests/readiness.test.mjs), [ordered discovery](../tests/history-pagination.test.mjs) and [idle tests](../tests/engine-idle.test.mjs) pass, including restart, pending signals, concurrency, fallback and cross-process wakeups. | Live traversal permits state changes behind its cursor. |
+| AS-039 | Binding changes | [Rebind tests](../tests/rebind.test.mjs) pass for progress, races, bounded failure review, exact authorization, atomic rejection and replay. | A full authorization must fit the documented bounds. |
+| AS-040 | Adoption | [Source and damage checks](../tests/adoption.test.mjs) and the previous-engine comparison pass. | Offline only. Integrity checks cannot detect arbitrary application-level corruption. |
+| AS-041 | Idle work | [Measurements and plan checks](idle.md) pass on the recorded host. | No cross-platform timing or suspension guarantee. |
+| AS-042 | Durable handoffs | [Crash matrix](../tests/durable-handoffs.test.mjs) passes all 16 combinations of two actions, two boundaries and four kill points, plus reconnect and gap checks. The separate SDK trial passed. | No model inference or real harness activation. |
 
 ## Open alignment and next validation
 
-Two interface questions remain explicit: Delivery inspection is required to expose the replay-safety deadline although its complete declared field list omits it, and the nested occurrence reason needs a skipped disposition code absent from the current closed enum. The specification has not been silently amended. See [implementation boundaries](implementation.md).
+The nested occurrence reason still needs an explicit skipped disposition code in the closed enum. See [implementation boundaries](implementation.md).
 
-The December 16 Node 26 cleanup follow-up passes all 186 authored tests, including recurrence, emitted schemas, engine behavior, CLI, and snapshot installation. Complete the missing crash/effect, two-engine, durable dedup receiver, deadline/concurrency, bounded-response, and cross-surface scenarios before claiming full conformance. Real harness and real suspension exercises remain separate integration work with their own setup and evidence.
+The newest run supersedes earlier counts and provisional runtime notes. The scenario map distinguishes historical component evidence from new integration checks. Full conformance still requires the remaining scenarios above, including separate real harness and suspension exercises.
