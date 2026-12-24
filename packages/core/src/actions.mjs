@@ -1,9 +1,34 @@
 import { executeCommand } from "../../adapter-command/src/index.mjs";
-import { postDelivery } from "../../adapter-http/src/index.mjs";
+import { getPreflightFailure, postDelivery } from "../../adapter-http/src/index.mjs";
 
 import { parseHttpAcknowledgment, validateActionResult } from "./action-result.mjs";
 import { createValidationError, validateResource } from "./validation.mjs";
 
+/**
+ * @typedef {"endpointAccepted" | "durablePublication" | "durableInput"} ReceiverBoundary
+ * @typedef {{deliveryId: string, acceptanceBoundary: ReceiverBoundary, receiverId: string, receiptId: string, acceptedAt: string}} AcceptanceReceipt
+ * @typedef {{firstOccurrenceId: string, lastOccurrenceId: string, representedCount: string, coalescedCount: string}} OccurrenceCoverage
+ * @typedef {{
+ *   format: "agent-schedules/delivery", instanceId: string, scheduleId: string, definitionGeneration: string,
+ *   deliveryId: string, attemptId: string, attemptNumber: string, actionId: string, actionRevision: string,
+ *   scheduledAt: string, firstScheduledAt: string, lastScheduledAt: string, representedCount: string,
+ *   occurrenceCoverage: OccurrenceCoverage, destination: unknown, payload: unknown, acceptanceBoundary: ReceiverBoundary,
+ *   firstAttemptAt: string, expiresAt: string | null, replaySafetyDeadlineAt: string | null, attemptDeadlineAt: string
+ * }} DeliveryEnvelope
+ * @typedef {{format: "agent-schedules/action-result", deliveryId: string, code?: string, message?: string} & (
+ *   {outcome: "accepted", effect: "accepted", receipt: AcceptanceReceipt} |
+ *   {outcome: "busy", effect: "none", receipt?: never} |
+ *   {outcome: "uncertain", effect: "possible", receipt?: AcceptanceReceipt} |
+ *   {outcome: "temporaryFailure" | "blocked" | "permanentRejection", effect: "none" | "possible", receipt?: AcceptanceReceipt}
+ * )} ReceiverResult
+ * @typedef {{attemptId: string, result: ReceiverResult}} HttpAcknowledgment
+ * @typedef {{signal: AbortSignal, deadlineMs: number}} ActionContext
+ * @typedef {(envelope: DeliveryEnvelope, context: ActionContext) => ReceiverResult | Promise<ReceiverResult>} Handler
+ * @typedef {(context: ActionContext) => string | null | Promise<string | null>} CredentialProvider
+ * @typedef {{handlers?: Record<string, Handler>, credentialProviders?: Record<string, CredentialProvider>}} HostRegistrations
+ */
+
+/** @param {HostRegistrations} options */
 export function snapshotRegistrations(options = {}) {
   if (!options || typeof options !== "object" || Array.isArray(options)) {
     throw createValidationError("INVALID_INPUT", "Host options must be an object.");
@@ -72,8 +97,8 @@ function createExecution(envelope, context) {
   }
 
   function getInterruption(beforeInvocation) {
-    if (context.signal.aborted) return "ACTION_ABORTED";
     if (!(remainingMs() > 0)) return "ATTEMPT_DEADLINE";
+    if (context.signal.aborted) return "ACTION_ABORTED";
 
     if (beforeInvocation && replaySafetyDeadlineAt !== null && context.now() >= replaySafetyDeadlineAt) {
       return "REPLAY_SAFETY_EXPIRED";
@@ -82,7 +107,10 @@ function createExecution(envelope, context) {
     return null;
   }
 
-  return { now: context.now, signal: context.signal, checkInvocation: context.checkInvocation, remainingMs, getInterruption };
+  return {
+    now: context.now, signal: context.signal, checkInvocation: context.checkInvocation,
+    onTransmission: context.onTransmission, remainingMs, getInterruption,
+  };
 }
 
 async function invokeHandler(handler, delivery, execution) {
@@ -108,7 +136,7 @@ async function invokeHttp(config, delivery, execution, registrations) {
   const body = Buffer.from(JSON.stringify(delivery));
   const interruption = execution.getInterruption(true);
 
-  if (interruption) return { outcome: "canceledBeforeInvocation", effect: "none", code: interruption };
+  if (interruption) return getPreflightFailure(interruption);
 
   let token;
 
@@ -118,12 +146,12 @@ async function invokeHttp(config, delivery, execution, registrations) {
     try {
       token = await provider({ signal: execution.signal, deadlineMs: execution.remainingMs() });
     } catch {
-      return { outcome: "temporaryFailure", effect: "none", code: "HTTP_CREDENTIAL_UNAVAILABLE" };
+      return getPreflightFailure(execution.getInterruption(true) ?? "HTTP_CREDENTIAL_UNAVAILABLE");
     }
 
     const afterLookup = execution.getInterruption(true);
 
-    if (afterLookup) return { outcome: "canceledBeforeInvocation", effect: "none", code: afterLookup };
+    if (afterLookup) return getPreflightFailure(afterLookup);
 
     if (typeof token !== "string" || token.length > 4_096 || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
       return { outcome: "blocked", effect: "none", code: "HTTP_CREDENTIAL_INVALID" };

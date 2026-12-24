@@ -11,6 +11,10 @@ const certificateErrors = new Set([
 
 /** Open one fresh connection. No request bytes are queued until authentication and the last admission check. */
 export function postDelivery(config, body, token, context) {
+  if (!Buffer.isBuffer(body) || body.length > 131_072) {
+    return { outcome: "blocked", effect: "none", code: "HTTP_BODY_INVALID" };
+  }
+
   const endpoint = parseHttpEndpoint(config);
   const client = endpoint.protocol === "https:" ? https : http;
   const headers = { "content-type": "application/json", "content-length": body.length, connection: "close" };
@@ -26,7 +30,7 @@ export function postDelivery(config, body, token, context) {
     if (checkInterruption()) return;
 
     context.signal.addEventListener("abort", checkInterruption, { once: true });
-    timer = setTimeout(checkInterruption, Math.min(Math.ceil(context.remainingMs()), 2_147_483_647));
+    scheduleDeadline();
 
     try {
       request = client.request(endpoint, {
@@ -50,14 +54,17 @@ export function postDelivery(config, body, token, context) {
       try {
         if (checkInterruption()) return;
 
-        if (context.checkInvocation && !await context.checkInvocation()) {
+        const authorized = !context.checkInvocation || await context.checkInvocation();
+
+        if (checkInterruption()) return;
+
+        if (!authorized) {
           finish({ outcome: "canceledBeforeInvocation", effect: "none", code: "ADMISSION_INVALIDATED" });
           return;
         }
 
-        if (checkInterruption()) return;
-
         startedAt = new Date(context.now()).toISOString();
+        context.onTransmission?.();
         request.end(body);
       } catch (error) {
         handleError(error);
@@ -106,6 +113,13 @@ export function postDelivery(config, body, token, context) {
       finish({ outcome: "uncertain", effect: "possible", code: "HTTP_ACK_UNAVAILABLE" });
     }
 
+    function scheduleDeadline() {
+      // A timer can fire early or cover only part of a long deadline.
+      timer = setTimeout(() => {
+        if (!checkInterruption()) scheduleDeadline();
+      }, Math.min(Math.ceil(context.remainingMs()), 2_147_483_647));
+    }
+
     function checkInterruption() {
       if (finished) return true;
 
@@ -114,7 +128,7 @@ export function postDelivery(config, body, token, context) {
       if (!code) return false;
 
       if (startedAt !== null) finish({ outcome: "uncertain", effect: "possible", code });
-      else finish({ outcome: "canceledBeforeInvocation", effect: "none", code });
+      else finish(getPreflightFailure(code));
 
       return true;
     }
@@ -129,4 +143,10 @@ export function postDelivery(config, body, token, context) {
       resolve({ ...evidence, startedAt });
     }
   });
+}
+
+export function getPreflightFailure(code) {
+  const transient = code === "ATTEMPT_DEADLINE" || code === "HTTP_CREDENTIAL_UNAVAILABLE";
+
+  return { outcome: transient ? "temporaryFailure" : "canceledBeforeInvocation", effect: "none", code };
 }
